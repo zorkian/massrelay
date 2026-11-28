@@ -220,6 +220,10 @@ impl InstallPlan {
         self.kept.is_some()
     }
 
+    pub fn registers_new(&self) -> bool {
+        self.shown.loaded.is_none() && self.shown.previous.is_none()
+    }
+
     /// Everything a confirmation of this approves, to compare across processes.
     pub fn approval(&self) -> String {
         format!("{:?} {:?}", self.shown, self.kept)

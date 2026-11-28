@@ -569,6 +569,41 @@ fn record(profile: &Path, key_file: &str, reload_pending: bool) -> Result<()> {
 
 #[test]
 #[ignore = "needs the system OpenSSH server"]
+fn a_remote_install_keeps_the_server_and_refuses_an_owed_reload() -> Result<()> {
+    let fixture = Fixture::new("")?;
+    let profile = fixture.profile("state")?;
+    let original = fixture.contents();
+    refused(
+        fixture.install(&profile)?.apply_retaining_server(),
+        "unsafe to install from this session",
+    );
+    assert_unconfigured(&profile);
+    assert_eq!(fixture.contents(), original);
+    assert_eq!(fixture.reloads(), 0);
+
+    fixture.install(&profile)?.apply()?;
+    let installed = fixture.contents();
+    assert_eq!(fixture.reloads(), 1);
+    fixture.install(&profile)?.apply_retaining_server()?;
+    assert_eq!(fixture.reloads(), 0);
+
+    let record_path = profile.join(SETUP_RECORD);
+    let record = fs::read_to_string(&record_path)?
+        .replace("\"reload_pending\":false", "\"reload_pending\":true");
+    assert!(record.contains("\"reload_pending\":true"));
+    file(&record_path, &record, 0o600)?;
+    refused(
+        fixture.install(&profile)?.apply_retaining_server(),
+        "unsafe to install from this session",
+    );
+    assert_eq!(fs::read_to_string(record_path)?, record);
+    assert_eq!(fixture.contents(), installed);
+    assert_eq!(fixture.reloads(), 0);
+    Ok(())
+}
+
+#[test]
+#[ignore = "needs the system OpenSSH server"]
 fn install_adds_one_loopback_key_file_and_uninstall_restores_the_file() -> Result<()> {
     let fixture = Fixture::new("Match User root\n    PasswordAuthentication yes\n")?;
     // A space in the path, as macOS has in its default state directory.

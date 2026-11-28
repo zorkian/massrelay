@@ -28,6 +28,7 @@ mod private;
 mod private_group;
 #[cfg(unix)]
 mod private_relay;
+mod remote_safety;
 #[cfg(unix)]
 #[allow(dead_code)]
 mod slot_store;
@@ -371,11 +372,20 @@ async fn execute(cli: Cli) -> Result<i32> {
         #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         Command::Start => background_service::control(&dir, ServiceAction::Start)?,
         #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-        Command::Restart => background_service::control(&dir, ServiceAction::Restart)?,
+        Command::Restart => {
+            remote_safety::require_independent(&dir, "restart")?;
+            background_service::control(&dir, ServiceAction::Restart)?;
+        }
         #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-        Command::Stop => background_service::control(&dir, ServiceAction::Stop)?,
+        Command::Stop => {
+            remote_safety::require_independent(&dir, "stop")?;
+            background_service::control(&dir, ServiceAction::Stop)?;
+        }
         #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-        Command::Update => return update::run(&dir).await,
+        Command::Update => {
+            remote_safety::require_independent(&dir, "update")?;
+            return update::run(&dir).await;
+        }
         #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         Command::UpdateSelfCheck => return update::self_check(&dir).await,
         #[cfg(any(target_os = "linux", target_os = "macos", windows))]
@@ -403,7 +413,12 @@ async fn execute(cli: Cli) -> Result<i32> {
         #[cfg(unix)]
         Command::RelayStore(command) => match command {
             RelayStore::Check => private_relay::store_check(&dir)?,
-            RelayStore::Backup { to, final_ } => private_relay::store_backup(&dir, &to, final_)?,
+            RelayStore::Backup { to, final_ } => {
+                if final_ {
+                    remote_safety::require_independent(&dir, "relay-store backup --final")?;
+                }
+                private_relay::store_backup(&dir, &to, final_)?;
+            }
             RelayStore::Restore {
                 from,
                 relay,
@@ -417,6 +432,7 @@ async fn execute(cli: Cli) -> Result<i32> {
             }
             RelayStore::Rotate { confirm } => {
                 anyhow::ensure!(confirm, "pass --confirm to start a new incarnation");
+                remote_safety::require_independent(&dir, "relay-store rotate")?;
                 private_relay::store_rotate(&dir)?
             }
         },

@@ -6,7 +6,8 @@ Build the binary, then run:
     python3 tests/private.py target/debug/massrelay
 
 Every relay, device and key is throwaway, in a temporary directory, on 127.0.0.1. Nothing here
-says anything about deployment, HTTPS or platform durability.
+says anything about deployment, HTTPS or platform durability. Run the driver from an independent
+session, since it also acts as the operator outside the peer shells it creates.
 """
 
 import base64
@@ -17,6 +18,7 @@ from pathlib import Path
 import pty
 import re
 import select
+import shlex
 import shutil
 import signal
 import socket
@@ -335,6 +337,47 @@ def _exercise(binary, root, processes):
     cli("a", "enable", "shell", "bob")
     terminal("b", "workstation", True)
     terminal("b", "workstation", False, "--elevated")
+
+    # Try to cut the operator's only session from inside it, including after env cleanup.
+    guarded, master, _ = open_shell("b", "alice")
+    try:
+        commands = [
+            ("restart",), ("stop",), ("uninstall", "--yes"), ("update",),
+            ("decline", "bob"), ("revoke", "bob"), ("disable", "shell", "bob"),
+            ("disable", "shell"), ("approve", "bob", "--reapprove"),
+        ]
+        denied_backup = root / "denied-backup"
+        commands = [args("a", *command) for command in commands] + [
+            args("relay", "relay-store", "backup", "--final", "--to", str(denied_backup)),
+            args("relay", "relay-store", "rotate", "--confirm"),
+        ]
+        script = "unset MASSRELAY_SHELL_HOST; "
+        for command in commands:
+            script += shlex.join(command) + " || test \"$?\" = 1 || exit 8; "
+        script += "printf '%s%s\\n' ACCESS_ STILL_WORKS; exit 0\r"
+        os.write(master, script.encode())
+        received = bytearray()
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            if not select.select([master], [], [], 1)[0]:
+                if guarded.poll() is not None:
+                    break
+                continue
+            try:
+                chunk = os.read(master, 65536)
+            except OSError:
+                break
+            if not chunk:
+                break
+            received.extend(chunk)
+        assert guarded.wait(timeout=5) == 0, bytes(received)
+        assert b"ACCESS_STILL_WORKS" in received, bytes(received)
+        assert received.count(b"Nothing was changed") == len(commands), bytes(received)
+        assert not denied_backup.exists()
+    finally:
+        os.close(master)
+        stop(guarded)
+    terminal("b", "alice", True)
 
     echo_target, other_target = TcpTarget(echo), TcpTarget(echo)
     tcp_service, other_service = f"tcp:{echo_target.port}", f"tcp:{other_target.port}"

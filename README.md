@@ -95,6 +95,11 @@ On Linux and macOS, shells run with the MassRelay account's usual permissions. O
 
 After creating or joining a network, stop any foreground `massrelay run` and run `massrelay install` to start a background service and set up SSH. Use `massrelay start`, `massrelay stop`, and `massrelay restart` to manage it. Linux uses a systemd user unit. macOS uses a LaunchAgent in your login session.
 
+From a detected remote session, MassRelay refuses `stop`, `restart`, and `uninstall` before they can cut the connection. A first install can start a new service while leaving system SSH alone. A remote reinstall can keep the running service and refresh SSH setup only if it can do so without replacing the service or reloading OpenSSH.
+Final relay backups and relay store rotation also require a console or access route independent of MassRelay.
+
+Session checks use environment and process information. They can refuse a local terminal multiplexer, and can't identify every detached job or remote desktop route. Starting a command through a scheduler does not give you a separate connection to the machine.
+
 `install` lists the service and SSH changes it plans to make and asks before making them. Pass `-y` or `--yes` to skip that question, which you must do when there's no terminal to answer it. Changes to the system SSH server may still need `sudo`, a password, or other operating system approval, which `--yes` doesn't skip. If no usable system SSH server is found, the list says so, and `install` sets up the service and this account's SSH aliases without inbound SSH.
 
 From a paired device with a shell grant, use `ssh mr-PEER` or `ssh massrelay-PEER`. MassRelay carries the connection to the host's system OpenSSH server. That server controls login, shell startup, and SSH features. The setup adds an account-specific key file for these loopback logins alongside the current files. Direct SSH keeps its existing configuration. If you change the server's `AuthorizedKeysFile` paths, rerun `massrelay install` to refresh the loopback rule.
@@ -122,6 +127,7 @@ Diagnostics come from the operating system. Entries marked `[audit]` come from M
 Use `massrelay rename NEW_NAME` to change how this device introduces itself to peers. They learn the new name the next time you connect after mutual approval. Use `massrelay rename PEER NEW_NAME` to change a local alias using the peer's current alias or exact endpoint ID. Both forms preserve permissions and live connections.
 
 Use `massrelay decline PEER` to end a pairing. Use `massrelay revoke PEER` to cut off access immediately on this device and remove the peer from the network once membership syncs.
+MassRelay refuses `decline`, `revoke`, `disable`, and `approve --reapprove` from a detected remote session because they can withdraw the access carrying it.
 
 ## What the relay can see
 
@@ -131,7 +137,7 @@ The relay also hosts an encrypted mailbox for membership and invites. It can see
 
 ## Update MassRelay
 
-Run `massrelay update` to download and check the latest release, wait for active MassRelay sessions to finish, then restart the installed service. If the new daemon fails to start, the updater restores the previous binary when it can do so safely. When a MassRelay session carries the command, it queues the update and prints where to check progress. Exit that session so the update can proceed. On Windows, the account running the update needs permission to start the installed service.
+From a console or access route independent of MassRelay, run `massrelay update` to download and check the latest release, wait for active MassRelay sessions to finish, then restart the installed service. If the new daemon fails to start, the updater restores the previous binary when it can do so safely. Detected remote sessions are refused before the update starts because its local health check cannot verify that you can reconnect. On Windows, the account running the update needs permission to start the installed service.
 
 The command needs a release it can download without a GitHub account. To bring an older installation up to a version that supports `update`, rerun the installer and restart the service. If an update was interrupted, rerun `massrelay update` to resume recovery.
 

@@ -1956,7 +1956,8 @@ pub async fn run(state_dir: &Path) -> Result<i32> {
     let identity = identify(&profile).await.map_err(|_| {
         anyhow!(
             "the running service predates 'massrelay update' and cannot hand over while idle. \
-             Run 'massrelay restart' once (this ends its live sessions), then 'massrelay update'"
+             From a console or access route independent of MassRelay, restart it and then run \
+             'massrelay update'"
         )
     })?;
     let service = host.service();
@@ -1973,7 +1974,8 @@ pub async fn run(state_dir: &Path) -> Result<i32> {
         .executable
         .as_deref()
         .context("the running service could not name its program file")?;
-    let restart = "Run 'massrelay restart' (this ends live sessions), then 'massrelay update'";
+    let restart = "From a console or access route independent of MassRelay, restart it and then run \
+                   'massrelay update'";
     ensure!(
         !text.ends_with(" (deleted)"),
         "the program file the service was started from has since been replaced. {restart}"
@@ -2174,6 +2176,7 @@ fn hand_over(
 /// directory, or with `recovering` finish or undo an interrupted update. Only
 /// `massrelay update` starts it, on Windows, from the staging directory.
 pub async fn apply_prepared(state_dir: &Path, recovering: bool) -> Result<i32> {
+    crate::remote_safety::require_independent_update_helper(state_dir)?;
     // Wait for the process that started this one to exit and release the installed file.
     blocking(|| {
         let _ = io::stdin().read_to_end(&mut Vec::new());

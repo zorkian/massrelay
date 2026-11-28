@@ -26,6 +26,9 @@
 //!   offline owner lock. `rename PEER NEW_NAME` changes a local alias through the running owner.
 //! - Every other command talks to the running runtime over its authenticated local control
 //!   channel; `status` and `peers` fall back to a read-only view when it is not running.
+//! - `decline`, `revoke`, `disable` (a peer's grant or a default) and `approve --reapprove`
+//!   can end the session that carries them. Each first requires
+//!   `remote_safety::require_independent`, before any prompt or control request.
 //!
 //! The device's endpoint identity serves peers only; every mailbox exchange uses a separate
 //! random transport identity.
@@ -319,6 +322,10 @@ pub async fn execute(state_dir: &Path, command: Command) -> Result<i32> {
             alias,
             reapprove,
         } => {
+            // A fresh approval ends the earlier pairing and its sessions.
+            if reapprove {
+                crate::remote_safety::require_independent(state_dir, "approve --reapprove")?;
+            }
             let (peer, suggested_alias) = approve_peer(&dir, &peer).await?;
             let alias = alias.unwrap_or(suggested_alias);
             let request = ControlRequest::Approve {
@@ -352,11 +359,13 @@ pub async fn execute(state_dir: &Path, command: Command) -> Result<i32> {
             }
         }
         Command::Decline { peer } => {
+            crate::remote_safety::require_independent(state_dir, "decline")?;
             let peer = peer_key(&dir, &peer).await?;
             control(&dir, ControlRequest::Decline { peer }).await?;
             println!("Declined locally.");
         }
         Command::Revoke { peer } => {
+            crate::remote_safety::require_independent(state_dir, "revoke")?;
             let peer = peer_key(&dir, &peer).await?;
             let ControlReply::CutOff {
                 pairing_error,
@@ -375,7 +384,10 @@ pub async fn execute(state_dir: &Path, command: Command) -> Result<i32> {
             }
         }
         Command::Enable { service, peer } => change(&dir, service, peer, true).await?,
-        Command::Disable { service, peer } => change(&dir, service, peer, false).await?,
+        Command::Disable { service, peer } => {
+            crate::remote_safety::require_independent(state_dir, "disable")?;
+            change(&dir, service, peer, false).await?;
+        }
         Command::List { full } => list(&dir, full).await?,
         Command::Expose {
             tcp,

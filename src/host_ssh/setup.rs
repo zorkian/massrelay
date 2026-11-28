@@ -882,10 +882,15 @@ impl InstallPlan {
     /// Make the changes shown. Fails, leaving things as they were, if what was shown no
     /// longer holds.
     pub(crate) fn apply(self) -> Result<()> {
-        self.perform().map_err(refused)
+        self.perform(false).map_err(refused)
     }
 
-    fn perform(self) -> Result<()> {
+    /// Reconcile private profile files without replacing or reloading the shared server.
+    pub(crate) fn apply_retaining_server(self) -> Result<()> {
+        self.perform(true).map_err(refused)
+    }
+
+    fn perform(self, retain_server: bool) -> Result<()> {
         let system = self.system.as_ref();
         let profile = &self.profile;
         // Before either lock: a password may be typed here.
@@ -908,6 +913,11 @@ impl InstallPlan {
         }
 
         let mut record = Record::load(profile, system.user())?;
+        ensure!(
+            !retain_server || (install.change.is_none() && !record.reload_pending),
+            "unsafe to install from this session: system SSH needs a configuration change or \
+             reload, and MassRelay cannot verify that you can reconnect. Nothing was changed"
+        );
         let created = {
             let _keys = lock(profile, AUTHORIZED_KEYS_LOCK)?;
             owned::make_key_file(profile, &mut record)?

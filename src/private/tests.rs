@@ -6000,6 +6000,32 @@ mod runtime {
                 .unwrap();
             std::fs::write(&included, &launch.config).unwrap();
             std::fs::write(&config, format!("Include \"{}\"\n", included.display())).unwrap();
+            // Exercise the real SSH process tree with the session variables stripped. The
+            // command must refuse before it tries to operate on the installed service.
+            let shell_word = |path: &std::path::Path| {
+                format!("'{}'", path.to_str().unwrap().replace('\'', "'\\''"))
+            };
+            let remote = format!(
+                "unset SSH_CONNECTION SSH_CLIENT SSH_TTY; {} --state-dir {} restart; \
+                 result=$?; printf 'still here\\n'; exit \"$result\"",
+                shell_word(&binary),
+                shell_word(bob.path.parent().unwrap())
+            );
+            let guarded = Command::new("/usr/bin/ssh")
+                .arg("-F")
+                .arg(&config)
+                .args([&launch.alias, &remote])
+                .kill_on_drop(true)
+                .output()
+                .await
+                .unwrap();
+            assert_eq!(guarded.status.code(), Some(1), "{guarded:?}");
+            assert_eq!(guarded.stdout, b"still here\n");
+            assert!(
+                String::from_utf8_lossy(&guarded.stderr).contains("Nothing was changed"),
+                "{guarded:?}"
+            );
+            withdrawn().await;
             let mut live = Command::new("/usr/bin/ssh")
                 .arg("-F")
                 .arg(&config)

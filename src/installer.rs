@@ -133,7 +133,12 @@ struct Plan {
 impl Plan {
     /// Look, changing nothing. With `host_done`, system SSH was dealt with before a handoff
     /// and is not looked at again.
-    fn read(dir: &Path, host_done: bool, #[cfg(windows)] options: InstallOptions) -> Result<Self> {
+    fn read(
+        dir: &Path,
+        host_done: bool,
+        independent: bool,
+        #[cfg(windows)] options: InstallOptions,
+    ) -> Result<Self> {
         let daemon = service::plan_install(
             dir,
             #[cfg(windows)]
@@ -142,7 +147,7 @@ impl Plan {
         let client = ssh_install::describe_register(dir)?;
         // A device without a usable system SSH server still gets the rest. Any other refusal,
         // such as a configuration that is unsafe or unclear, stops the install here.
-        let host = if host_done {
+        let host = if host_done || (!independent && daemon.registers_new()) {
             Err(String::new())
         } else {
             match host_ssh::plan_install(dir) {
@@ -204,7 +209,12 @@ pub async fn install(
         dir.display()
     );
     let dir = ssh_install::canonical(dir)?;
+    let independent = crate::remote_safety::is_independent()?;
     if handoff.is_some() {
+        ensure!(
+            independent,
+            "unsafe to finish an install from this session. Nothing was changed"
+        );
         ensure!(
             carried(&dir, "install").await?.is_none(),
             "the process that was to finish the install still depends on MassRelay; it \
@@ -215,12 +225,13 @@ pub async fn install(
     let plan = Plan::read(
         &dir,
         cfg!(unix) && handoff.is_some(),
+        independent,
         #[cfg(windows)]
         options,
     )?;
     match handoff {
         Some(handoff) => finish(&dir, plan, handoff).await,
-        None => confirmed(&dir, plan, confirmation).await,
+        None => confirmed(&dir, plan, confirmation, independent).await,
     }
 }
 
@@ -239,21 +250,47 @@ fn handoff() -> Result<Option<Handoff>> {
 }
 
 /// Show the plan, and once it is confirmed carry it out or hand it over.
-async fn confirmed(dir: &Path, mut plan: Plan, confirmation: Confirmation) -> Result<()> {
+async fn confirmed(
+    dir: &Path,
+    mut plan: Plan,
+    confirmation: Confirmation,
+    independent: bool,
+) -> Result<()> {
     let session = carried(dir, "install").await?;
     if let Some(session) = &session {
         plan.daemon.carried_by(&session.runtime)?;
     }
-    let separate = session
-        .as_ref()
-        .is_some_and(|session| handed_over(plan.daemon.keeps(), session.ssh, cfg!(windows)));
+    // A fresh registration can start a new profile without touching a working
+    // service. The shared SSH server still has to be left alone.
+    let starts_new = !independent
+        && session.is_none()
+        && plan.daemon.registers_new()
+        && !dir
+            .join(cli::DIR_NAME)
+            .join(runtime::CONTROL.marker)
+            .try_exists()?;
+    ensure!(
+        independent || plan.daemon.keeps() || starts_new,
+        "unsafe to install from this session: the background service may have to restart, and \
+         MassRelay cannot verify that you can reconnect. Nothing was changed"
+    );
+    let separate = independent
+        && session
+            .as_ref()
+            .is_some_and(|session| handed_over(plan.daemon.keeps(), session.ssh, cfg!(windows)));
     let approval = plan.approval();
-    let host_changes = match &plan.host {
-        Ok(plan) => plan.to_string(),
-        Err(reason) => format!(
-            "unavailable, so nothing is changed here: {reason}\n\
-             run 'massrelay install' again once that is corrected"
-        ),
+    let host_changes = if starts_new {
+        "Leave the system SSH server as it is. Inbound SSH setup requires a console \
+         or access route independent of MassRelay."
+            .into()
+    } else {
+        match &plan.host {
+            Ok(plan) => plan.to_string(),
+            Err(reason) => format!(
+                "unavailable, so nothing is changed here: {reason}\n\
+                 run 'massrelay install' again once that is corrected"
+            ),
+        }
     };
     let mut sections = vec![
         ("Background service", plan.daemon.to_string()),
@@ -299,12 +336,21 @@ async fn confirmed(dir: &Path, mut plan: Plan, confirmation: Confirmation) -> Re
         // SAFETY: ignoring a signal installs no handler.
         unsafe { libc::signal(libc::SIGHUP, libc::SIG_IGN) };
     }
+    if !independent {
+        // Check and apply the SSH part before writing aliases or touching the service.
+        // Windows can restart the shared sshd even when keeping MassRelay.
+        if !starts_new {
+            set_up_host(plan.host, true)?;
+        }
+        let installed = plan.daemon.apply()?;
+        return register(dir, &installed);
+    }
     if !separate {
         let installed = plan.daemon.apply()?;
         return connect(dir, &installed, plan.host);
     }
     #[cfg(unix)]
-    set_up_host(plan.host).context(
+    set_up_host(plan.host, false).context(
         "system SSH access to this device is not set up, so the service and aliases were left \
          as they were. Correct this and run 'massrelay install' again",
     )?;
@@ -370,7 +416,7 @@ fn connect(
     host: Result<host_ssh::InstallPlan, String>,
 ) -> Result<()> {
     register(dir, installed)?;
-    set_up_host(host).context(
+    set_up_host(host, false).context(
         "the background service is installed, but system SSH access to this device is not \
          set up. Correct this and run 'massrelay install' again",
     )
@@ -385,8 +431,9 @@ fn register(dir: &Path, installed: &Path) -> Result<()> {
     ssh_install::register(installed)
 }
 
-fn set_up_host(host: Result<host_ssh::InstallPlan, String>) -> Result<()> {
+fn set_up_host(host: Result<host_ssh::InstallPlan, String>, retain_server: bool) -> Result<()> {
     match host {
+        Ok(plan) if retain_server => plan.apply_retaining_server(),
         Ok(plan) => plan.apply(),
         Err(reason) => {
             say(format!(
@@ -399,6 +446,7 @@ fn set_up_host(host: Result<host_ssh::InstallPlan, String>) -> Result<()> {
 }
 
 pub async fn uninstall(dir: &Path, confirmation: Confirmation) -> Result<()> {
+    crate::remote_safety::require_independent(dir, "uninstall")?;
     let dir = ssh_install::canonical(dir)?;
     let daemon = service::plan_uninstall(&dir)?;
     let host = host_ssh::plan_uninstall(&dir)?;

@@ -1930,7 +1930,6 @@ mod service_fixture {
         io::{AsyncReadExt, AsyncWriteExt},
         time::timeout,
     };
-    use windows_sys::Win32::System::JobObjects::IsProcessInJob;
 
     /// Typed into PowerShell, which inspects its own token and exits with what it found: 32,
     /// plus 1 if it is an administrator, 2 at medium integrity, 4 at high integrity and 8 if
@@ -2002,10 +2001,8 @@ mod service_fixture {
         /// The installed program, and the process of the service installed with it.
         program: PathBuf,
         service_process: u32,
-        /// The explicitly configured shell, which the second install replaces with the default.
+        /// The explicitly configured shell, which can be kept without a restart.
         other_shell: PathBuf,
-        /// A pipe that gives the account's password to this account alone.
-        password_pipe: String,
     }
 
     #[test]
@@ -2023,29 +2020,8 @@ mod service_fixture {
         })
     }
 
-    /// Install from a shell made as the service makes a peer's, marked as the installed
-    /// service's own: first with nothing to change, then registering the default shell, which
-    /// restarts it. That shell is ended as soon as the install says it is queued.
+    /// A carried shell can keep the running service, and refuses changes that could strand it.
     async fn install_from_a_shell(hosted: &Hosted) -> Result<()> {
-        // This probe, like the installed service, is started by the service manager. Looked
-        // at independently of what it tests: no job object holds it, so none can excuse a
-        // handoff that fails.
-        let mut member = 0;
-        // SAFETY: the pseudo-handle of this process is always valid; a null job asks about
-        // any job.
-        ensure!(
-            unsafe { IsProcessInJob(GetCurrentProcess(), null_mut(), &mut member) } != 0,
-            "check this process's job membership: {}",
-            io::Error::last_os_error()
-        );
-        ensure!(member == 0, "the probe service runs in a job object");
-
-        let mut password = String::new();
-        let mut pipe = File::open(format!(r"\\.\pipe\{}", hosted.password_pipe))
-            .context("open the password pipe")?;
-        io::Read::read_to_string(&mut pipe, &mut password)?;
-        ensure!(!password.is_empty(), "no password was given");
-
         let shell = PathBuf::from(powershell()?);
         let mut pty = Pty::spawn_with_privilege(250, 50, Some(&shell), Arc::new(()), true)
             .context("start a shell")?;
@@ -2067,23 +2043,45 @@ mod service_fixture {
                 hosted.other_shell.display()
             );
             writer.write_all(unchanged.as_bytes()).await?;
-            shown(&mut reader, &mut output, "EXIT0.", true).await?;
+            shown(&mut reader, &mut output, "EXIT0.").await?;
             ensure!(
                 screen(&output).contains("KeptMassRelay-"),
                 "the unchanged service was not kept"
             );
+            writer
+                .write_all(b"Remove-Item Env:MASSRELAY_SHELL_HOST\r")
+                .await?;
 
-            let replacing = format!("{install}\r");
-            writer.write_all(replacing.as_bytes()).await?;
-            shown(&mut reader, &mut output, "Proceed?[y/N]", true).await?;
-            writer.write_all(b"y\r").await?;
-            shown(&mut reader, &mut output, "Passwordfor", true).await?;
-            writer.write_all(format!("{password}\r").as_bytes()).await?;
-            shown(&mut reader, &mut output, "Queued.", false).await?;
-            ensure!(
-                !screen(&output).contains(&password),
-                "the shell showed the password"
+            let cli = format!(
+                "& '{}' --state-dir '{}'",
+                hosted.program.display(),
+                hosted.state.display()
             );
+            for (index, command) in [
+                format!("{install} --yes"),
+                format!("{cli} restart"),
+                format!("{cli} stop"),
+                format!("{cli} update"),
+                format!("{cli} uninstall --yes"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                output.clear();
+                writer
+                    .write_all(format!("{command}; \"CHECK{index}-$LASTEXITCODE.\"\r").as_bytes())
+                    .await?;
+                shown(&mut reader, &mut output, &format!("CHECK{index}-1.")).await?;
+                ensure!(
+                    screen(&output).contains("Nothingwaschanged"),
+                    "{command} did not report an unchanged service"
+                );
+                ensure!(
+                    crate::update::Service::state(&managed(&hosted.state)?)?
+                        == crate::update::Manager::Running(hosted.service_process),
+                    "{command} changed the running service"
+                );
+            }
         }
         // The session ends here, with whatever still runs on its console.
         drop(pty);
@@ -2096,7 +2094,6 @@ mod service_fixture {
         reader: &mut (impl AsyncReadExt + Unpin),
         output: &mut Vec<u8>,
         wanted: &str,
-        show_transcript: bool,
     ) -> Result<()> {
         let read = timeout(Duration::from_secs(120), async {
             let mut chunk = [0u8; 4096];
@@ -2111,9 +2108,6 @@ mod service_fixture {
         read.map_err(|_| anyhow!("it was not shown in 120 seconds"))
             .flatten()
             .with_context(|| {
-                if !show_transcript {
-                    return format!("waiting for {wanted:?} after entering the password");
-                }
                 let end = &output[output.len().saturating_sub(4096)..];
                 format!(
                     "waiting for {wanted:?}; the output ends {:?}",

@@ -457,6 +457,11 @@ impl InstallPlan {
         self.kept.is_some()
     }
 
+    #[cfg(windows)]
+    pub fn registers_new(&self) -> bool {
+        self.shown.existing.is_none()
+    }
+
     /// Everything a confirmation of this approves, to compare across processes.
     pub fn approval(&self) -> String {
         format!("{:?} {:?}", self.shown, self.kept)
