@@ -1379,8 +1379,7 @@ fn exchange(
                 if reported != Some((connections, exposures)) {
                     reported = Some((connections, exposures));
                     say(format!(
-                        "Waiting for {} on {what} to end. The service keeps running. Ctrl-C \
-                         stops waiting.",
+                        "Waiting for {} on {what} to end. The service keeps running.",
                         describe(connections, exposures)
                     ));
                 }
@@ -1873,10 +1872,67 @@ async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) 
         .context("the update task failed")
 }
 
-/// The `update` command.
-pub async fn run(state_dir: &Path) -> Result<i32> {
+/// Set by the scheduler in the detached worker.
+pub(crate) const QUEUED: &str = "MASSRELAY_QUEUED_UPDATE";
+
+#[cfg(unix)]
+pub(crate) const DOWNLOAD_ENV: &[&str] = &[
+    "HTTPS_PROXY",
+    "https_proxy",
+    "HTTP_PROXY",
+    "http_proxy",
+    "NO_PROXY",
+    "no_proxy",
+    "ALL_PROXY",
+    "all_proxy",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+];
+
+fn in_worker(state_dir: &Path) -> Result<bool> {
     #[cfg(windows)]
-    crate::background_service::wait_for_activation()?;
+    {
+        let _ = state_dir;
+        crate::background_service::wait_for_activation()
+    }
+    #[cfg(unix)]
+    {
+        if std::env::var_os(QUEUED).as_deref() != Some(std::ffi::OsStr::new("1")) {
+            return Ok(false);
+        }
+        crate::background_service::managed(state_dir)?.verify_update_worker()?;
+        Ok(true)
+    }
+}
+
+async fn queue_update(state_dir: &Path) -> Result<()> {
+    let host = live(state_dir)?;
+    let program = std::env::current_exe().context("find the running MassRelay executable")?;
+    let queued = blocking(move || {
+        #[cfg(unix)]
+        {
+            let parent = program
+                .parent()
+                .context("the MassRelay executable has no parent directory")?;
+            check_ancestry(parent)?;
+            check_program(&program)?;
+            ensure!(
+                host.service.launches(&program)?,
+                "run the copy of MassRelay configured for this device's background service"
+            );
+        }
+        host.service.queue_update(&program)
+    })
+    .await??;
+    #[cfg(windows)]
+    let queued = format!("Update queued. Update log     {queued}");
+    say(queued);
+    say("Close any sessions carried by this device so the update can proceed.");
+    Ok(())
+}
+
+/// Queue an update before staging anything. The worker waits for sessions to drain.
+pub async fn run(state_dir: &Path) -> Result<i32> {
     ensure!(
         cli::profile_exists(state_dir),
         "no device profile in {}; there is no service to update",
@@ -1885,48 +1941,19 @@ pub async fn run(state_dir: &Path) -> Result<i32> {
     let state_dir = state_dir
         .canonicalize()
         .context("resolve the device state directory")?;
+    if !in_worker(&state_dir)? {
+        ensure!(
+            crate::remote_safety::is_independent().unwrap_or(false),
+            "update is unsafe from this session: MassRelay cannot verify that peers can \
+             reconnect after the switch. Run it from a local console that stays available \
+             if MassRelay stops. Nothing was changed"
+        );
+        queue_update(&state_dir).await?;
+        return Ok(0);
+    }
     let profile = state_dir.join(cli::DIR_NAME);
     let host = live(&state_dir)?;
     let timing = Timing::default();
-
-    // A command may run inside a session of the service itself: a MassRelay shell marks its
-    // processes, and the runtime knows the ends of an SSH login that it carries.
-    let shell = std::env::var(crate::private::HOST_ENV)
-        .ok()
-        .and_then(|value| value.parse::<u32>().ok());
-    let login = runtime::local_ssh_tunnel(&profile)
-        .await
-        .context("check whether this SSH login is carried by the service being updated")?
-        .map(|identity| identity.pid);
-    if (shell.is_some() || login.is_some())
-        && matches!(host.service.state()?, Manager::Running(pid)
-            if [shell, login].contains(&Some(pid)))
-    {
-        // Recovery can wait for idle, too. Leave this session before touching its journal.
-        let program = std::env::current_exe().context("find the running MassRelay executable")?;
-        let queued = blocking(move || {
-            #[cfg(unix)]
-            {
-                let parent = program
-                    .parent()
-                    .context("the MassRelay executable has no parent directory")?;
-                check_ancestry(parent)?;
-                check_program(&program)?;
-                ensure!(
-                    host.service.launches(&program)?,
-                    "run the copy of MassRelay configured for this device's background service"
-                );
-            }
-            host.service.queue_update(&program)
-        })
-        .await??;
-        #[cfg(windows)]
-        let queued = format!(
-            "Update queued. Exit this shell so sessions can drain.\nUpdate log     {queued}"
-        );
-        say(queued);
-        return Ok(0);
-    }
 
     // An unfinished update comes first. Recovery may replace the installed program, which on
     // Windows this process maps, so there it runs in the helper.
@@ -1956,7 +1983,7 @@ pub async fn run(state_dir: &Path) -> Result<i32> {
     let identity = identify(&profile).await.map_err(|_| {
         anyhow!(
             "the running service predates 'massrelay update' and cannot hand over while idle. \
-             From a console or access route independent of MassRelay, restart it and then run \
+             From a console or access route independent of MassRelay, stop and start it with the service manager, then run \
              'massrelay update'"
         )
     })?;
@@ -1974,20 +2001,13 @@ pub async fn run(state_dir: &Path) -> Result<i32> {
         .executable
         .as_deref()
         .context("the running service could not name its program file")?;
-    let restart = "From a console or access route independent of MassRelay, restart it and then run \
+    let restart = "From a console or access route independent of MassRelay, stop and start it with the service manager, then run \
                    'massrelay update'";
     ensure!(
         !text.ends_with(" (deleted)"),
         "the program file the service was started from has since been replaced. {restart}"
     );
     let installed = PathBuf::from(text);
-    ensure!(
-        ![shell, login].contains(&Some(identity.pid)),
-        "this command is running inside a MassRelay shell or SSH session on this device. The \
-         update waits for every session to end, including that one, and ending it ends this \
-         command. Run 'massrelay update' from a local terminal or another kind of remote session"
-    );
-
     // The program and the whole path to it are checked before the program is run for its
     // version and before anything is written or run beside it. Everything below happens
     // under the staging lock, and is checked again, under the same lock, at the moment the
@@ -2152,8 +2172,7 @@ fn hand_over(
         Ok(pid) => {
             say(format!(
                 "The update continues in a helper (process {pid}) that reports here when it is \
-                 done. It waits until this device is idle; Ctrl-C cancels it. Check the result \
-                 with 'massrelay status'."
+                 done. It waits until this device is idle. Check the result with 'massrelay status'."
             ));
             // Dropping the staging lock lets the helper take it.
             drop(staging);
@@ -2175,8 +2194,14 @@ fn hand_over(
 /// The `update-apply` command: exchange and verify from a prepared journal and staging
 /// directory, or with `recovering` finish or undo an interrupted update. Only
 /// `massrelay update` starts it, on Windows, from the staging directory.
+#[cfg(windows)]
 pub async fn apply_prepared(state_dir: &Path, recovering: bool) -> Result<i32> {
-    crate::remote_safety::require_independent_update_helper(state_dir)?;
+    ensure!(
+        std::env::var_os(QUEUED).is_some()
+            && std::env::var_os(crate::private::HOST_ENV).is_none()
+            && std::env::var_os(crate::private::SSH_ENV).is_none(),
+        "the update helper must be started by the detached worker. Run 'massrelay update'. Nothing was changed"
+    );
     // Wait for the process that started this one to exit and release the installed file.
     blocking(|| {
         let _ = io::stdin().read_to_end(&mut Vec::new());

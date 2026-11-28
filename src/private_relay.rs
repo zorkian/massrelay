@@ -43,8 +43,9 @@
 //! aside and starts a new incarnation in place. Nothing deletes an object or a store.
 
 use std::{
+    ffi::OsStr,
     fs::{self, File},
-    io::Write as _,
+    io::{self, ErrorKind, Write as _},
     net::SocketAddr,
     path::{Path, PathBuf},
     sync::Arc,
@@ -82,6 +83,19 @@ const SIGNATURE_FILE: &str = "manifest.sig";
 const CONSUMED_FILE: &str = "restored.json";
 const MANIFEST_FORMAT: &str = "massrelay-private-relay-backup/experimental-0";
 const MANIFEST_DOMAIN: &[u8] = b"massrelay private relay backup manifest\0";
+/// What the relay keeps directly in its state directory, whether or not it exists yet. A
+/// backup never goes to or under any of these.
+const RESERVED_NAMES: [&str; 8] = [
+    LEGACY_PROFILE_FILE,
+    PRIVATE_PROFILE_FILE,
+    ACCESS_FILE,
+    STORE_DIR,
+    SEALED_FILE,
+    RETIRED_DIR,
+    EVENT_FILE,
+    // Created by `storage::lock`.
+    "lock",
+];
 
 #[derive(Clone, Serialize, Deserialize)]
 struct Profile {
@@ -614,10 +628,94 @@ fn sync_dir(dir: &Path) -> Result<()> {
         .with_context(|| format!("sync {}", dir.display()))
 }
 
+/// Where `path` leads: every symlink followed, a dangling one included, with the names that do
+/// not exist yet appended. Reads only.
+fn resolve(path: &Path) -> Result<PathBuf> {
+    // Drops trailing separators and `.`, which would hide that the last name is a link.
+    let path: PathBuf = path.components().collect();
+    let context = || format!("resolve {}; nothing was changed", path.display());
+    let absent =
+        |error: &io::Error| matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory);
+    match fs::canonicalize(&path) {
+        Ok(path) => return Ok(path),
+        Err(error) if absent(&error) => {}
+        Err(error) => return Err(error).with_context(context),
+    }
+    // A missing path ending in `..` leads nowhere.
+    let name = path.file_name().with_context(context)?;
+    let parent = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    match fs::read_link(&path) {
+        Ok(target) => resolve(&parent.join(target)),
+        Err(error) if absent(&error) => Ok(resolve(parent)?.join(name)),
+        Err(error) => Err(error).with_context(context),
+    }
+}
+
+/// Whether two paths exist and are the same file or directory.
+fn same_file(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+
+    matches!(
+        (fs::metadata(a), fs::metadata(b)),
+        (Ok(a), Ok(b)) if (a.dev(), a.ino()) == (b.dev(), b.ino())
+    )
+}
+
+/// Whether two resolved paths name the same entry. Besides paths the filesystem reports as one
+/// file, names in one directory that differ only in case match: on a case-insensitive
+/// filesystem they are one entry, even before it exists.
+fn same_entry(a: &Path, b: &Path) -> bool {
+    // Upper case first, so that characters such as the long s fold to their ASCII form.
+    let fold = |name: &OsStr| name.to_str().map(|name| name.to_uppercase().to_lowercase());
+    if a == b || same_file(a, b) {
+        return true;
+    }
+    match (a.parent(), a.file_name(), b.parent(), b.file_name()) {
+        (Some(a_dir), Some(a_name), Some(b_dir), Some(b_name)) => {
+            fold(a_name).is_some_and(|a_name| fold(b_name) == Some(a_name))
+                && (a_dir == b_dir || same_file(a_dir, b_dir))
+        }
+        _ => false,
+    }
+}
+
+/// Refuse a backup destination that is the state directory, or is or lies under one of the
+/// relay's own entries in it, however either path is spelled. Reads only.
+fn refuse_reserved_destination(dir: &Path, out: &Path) -> Result<()> {
+    let state = resolve(dir)?;
+    let destination = resolve(out)?;
+    ensure!(
+        destination != state && !same_file(&destination, &state),
+        "{} is the relay's state directory; back up into a new directory. Nothing was changed",
+        out.display()
+    );
+    for name in RESERVED_NAMES {
+        // The entry itself may be a link to somewhere else.
+        let reserved = resolve(&state.join(name))?;
+        ensure!(
+            !destination
+                .ancestors()
+                .any(|path| same_entry(path, &reserved)),
+            "{} is or is inside {name}, which the private relay in {} reserves; choose another \
+             backup directory. Nothing was changed",
+            out.display(),
+            dir.display()
+        );
+    }
+    Ok(())
+}
+
 /// Back up the stopped relay into `out`, a directory that must not exist yet. With `final`,
 /// seal the store first: the snapshot is then its incarnation's complete final state, and this
 /// relay refuses to serve again. A store sealed earlier is always backed up as complete.
+/// An `out` that is the state directory, or reaches one of the relay's own entries in it, is
+/// refused before anything is created or changed.
 pub fn store_backup(dir: &Path, out: &Path, final_: bool) -> Result<()> {
+    // First: taking the lock and opening the store both write.
+    refuse_reserved_destination(dir, out)?;
     let _lock = storage::lock(dir)?;
     let (profile, store) = open(dir, true)?;
     let grants = fs::read(dir.join(ACCESS_FILE)).with_context(|| {
@@ -1370,6 +1468,189 @@ mod tests {
             Grants::load(&relay).unwrap().current()
         );
         assert!(backup.join(CONSUMED_FILE).exists());
+    }
+
+    /// Every entry under `root` with its link target or file bytes.
+    fn tree(root: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+        let mut entries = std::collections::BTreeMap::new();
+        let mut dirs = vec![root.to_path_buf()];
+        while let Some(dir) = dirs.pop() {
+            for entry in fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                let kind = fs::symlink_metadata(&path).unwrap().file_type();
+                let content = if kind.is_symlink() {
+                    fs::read_link(&path)
+                        .unwrap()
+                        .into_os_string()
+                        .into_encoded_bytes()
+                } else if kind.is_dir() {
+                    dirs.push(path.clone());
+                    Vec::new()
+                } else {
+                    fs::read(&path).unwrap()
+                };
+                entries.insert(path, content);
+            }
+        }
+        entries
+    }
+
+    fn assert_backup_refused(root: &Path, dir: &Path, out: &Path) {
+        let before = tree(root);
+        for final_ in [false, true] {
+            let refused = err(store_backup(dir, out, final_));
+            assert!(
+                refused.to_lowercase().contains("nothing was changed"),
+                "{}: {refused}",
+                out.display()
+            );
+            assert!(tree(root) == before, "{} changed state", out.display());
+        }
+    }
+
+    /// A backup aimed at the relay's own entries, present or not and however spelled, changes
+    /// nothing: no seal, no store cleanup and no new path.
+    #[test]
+    fn backup_refuses_reserved_destinations_before_changing_anything() {
+        use std::os::unix::fs::symlink;
+
+        let (udp, url) = addresses();
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let dir = root.join("relay");
+        create(&dir, udp, url).unwrap();
+        // Opening the store would discard this.
+        fs::write(dir.join(STORE_DIR).join("staging/.stage-left"), b"partial").unwrap();
+        symlink(&dir, root.join("state-link")).unwrap();
+        symlink(dir.join(STORE_DIR), root.join("store-link")).unwrap();
+
+        for name in RESERVED_NAMES {
+            let mut spellings = vec![
+                dir.join(name),
+                dir.join(name).join("backup"),
+                dir.join(name).join("missing/backup"),
+                PathBuf::from(format!("{}/{name}/", dir.display())),
+                PathBuf::from(format!("{}/./{name}/.", dir.display())),
+                dir.join(STORE_DIR).join("..").join(name),
+                root.join("state-link").join(name),
+                root.join("store-link/..").join(name),
+                // One entry with the above on a case-insensitive filesystem.
+                dir.join(name.to_uppercase()),
+                dir.join(name.to_uppercase()).join("backup"),
+            ];
+            // The long s and the Kelvin sign fold to ASCII letters too.
+            let folded = name.replace('s', "\u{17f}").replace('k', "\u{212a}");
+            if folded != name {
+                spellings.push(dir.join(folded));
+            }
+            for out in spellings {
+                assert_backup_refused(root, &dir, &out);
+            }
+
+            // A final link to the entry, directly, through another link, and relative.
+            let link = root.join(format!("to-{name}"));
+            symlink(dir.join(name), &link).unwrap();
+            let chain = root.join(format!("chain-{name}"));
+            symlink(format!("to-{name}"), &chain).unwrap();
+            for out in [
+                link.clone(),
+                link.join("backup"),
+                PathBuf::from(format!("{}/", chain.display())),
+            ] {
+                assert_backup_refused(root, &dir, &out);
+            }
+        }
+
+        // Another name for a reserved file, which only the filesystem can tell.
+        let hard = root.join("hard-profile");
+        fs::hard_link(dir.join(PRIVATE_PROFILE_FILE), &hard).unwrap();
+        assert_backup_refused(root, &dir, &hard);
+        assert_backup_refused(root, &dir, &hard.join("backup"));
+
+        // The state directory, and spellings that cannot be resolved.
+        for out in [
+            dir.clone(),
+            root.join("state-link"),
+            dir.join("missing/.."),
+            dir.join("missing/../mailbox"),
+        ] {
+            assert_backup_refused(root, &dir, &out);
+        }
+        symlink("loop", root.join("loop")).unwrap();
+        assert_backup_refused(root, &dir, &root.join("loop/backup"));
+
+        // The state directory may be named through a link, or not exist at all.
+        assert_backup_refused(root, &root.join("state-link"), &dir.join(SEALED_FILE));
+        let absent = root.join("absent");
+        assert_backup_refused(root, &absent, &absent);
+        assert_backup_refused(root, &absent, &absent.join(STORE_DIR));
+    }
+
+    /// An entry that is a link reserves where it leads, whether or not that exists yet.
+    #[test]
+    fn backup_refuses_the_targets_of_linked_reserved_entries() {
+        use std::os::unix::fs::symlink;
+
+        let (udp, url) = addresses();
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let dir = root.join("relay");
+        create(&dir, udp, url).unwrap();
+        fs::rename(dir.join(STORE_DIR), root.join("store")).unwrap();
+        symlink(root.join("store"), dir.join(STORE_DIR)).unwrap();
+        fs::create_dir(root.join("old")).unwrap();
+        symlink("../old", dir.join(RETIRED_DIR)).unwrap();
+        symlink(root.join("seal"), dir.join(SEALED_FILE)).unwrap();
+        symlink(root.join("events/log"), dir.join(EVENT_FILE)).unwrap();
+
+        for out in [
+            "store/backup",
+            "old/backup",
+            "seal",
+            "seal/backup",
+            "events/log",
+        ] {
+            assert_backup_refused(root, &dir, &root.join(out));
+        }
+        // Only the linked entry is reserved, not its neighbours.
+        fs::create_dir(root.join("events")).unwrap();
+        store_backup(&dir, &root.join("events/backup"), false).unwrap();
+    }
+
+    #[test]
+    fn backup_accepts_paths_that_only_resemble_reserved_ones() {
+        use std::os::unix::fs::symlink;
+
+        let (udp, url) = addresses();
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let dir = root.join("relay");
+        let (profile, _) = create(&dir, udp, url).unwrap();
+        put(&dir, 1);
+        fs::create_dir(dir.join("backups")).unwrap();
+        fs::create_dir(root.join("outside")).unwrap();
+        symlink(root.join("outside"), dir.join("linked")).unwrap();
+        symlink(root.join("outside"), root.join("alias")).unwrap();
+
+        for out in [
+            root.join("sibling"),
+            root.join(STORE_DIR),
+            root.join("alias/through-link"),
+            dir.join("mailbox-backup"),
+            dir.join("backups").join(RETIRED_DIR),
+            dir.join("linked/from-state"),
+            dir.join(STORE_DIR).join("../beside-store"),
+            PathBuf::from(format!("{}/trailing/", root.display())),
+        ] {
+            store_backup(&dir, &out, false).unwrap();
+            let target = tempfile::tempdir().unwrap();
+            store_restore(target.path(), &out, &profile.server.id, false).unwrap();
+        }
+        let last = dir.join("backups/final");
+        store_backup(&dir, &last, true).unwrap();
+        let target = root.join("restored");
+        store_restore(&target, &last, &profile.server.id, true).unwrap();
+        assert!(holds(&target, 1));
     }
 
     /// Rotation sets the store aside untouched, sealed or damaged alike, and starts a new

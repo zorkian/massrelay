@@ -195,15 +195,17 @@ try {
     Assert ($logged.Output -match '\[audit\] device started') "Logs did not show the Windows service audit: $($logged.Output)"
     $first = $service.ProcessId
 
-    # A second install replaces the registration and restarts the one service.
+    # An install that would reconfigure a running service must refuse before stopping it.
     $again = Invoke-Tool $exe $install $secret
-    Assert ($again.ExitCode -eq 0) "The second install failed: $($again.Error)"
-    Assert ([IO.File]::ReadAllText($sshConfig) -ceq $sshConfigAfterInstall) 'Reinstall changed the existing SSH config.'
-    Assert (@(Get-TestService).Count -eq 1) 'The second install registered another service.'
+    Assert ($again.ExitCode -ne 0) 'Reinstall with new credentials unexpectedly succeeded.'
+    Assert ([IO.File]::ReadAllText($sshConfig) -ceq $sshConfigAfterInstall) 'Refused reinstall changed the existing SSH config.'
+    Assert (@(Get-TestService).Count -eq 1) 'Reinstall registered another service.'
     $service = Get-DeviceService $name
-    Assert ($service.State -eq 'Running' -and $service.ProcessId -ne $first) 'The second install did not restart the service.'
+    Assert ($service.State -eq 'Running' -and $service.ProcessId -eq $first) 'Reinstall changed the running service.'
+    $stopped = Invoke-Device @('stop', '--force')
+    Assert ($stopped.ExitCode -eq 0) "stop before reconfiguration failed: $($stopped.Error)"
 
-    # Start from a custom shell so installing with the default requires a restart.
+    # A custom shell makes the later hosted install request a different registration.
     $otherShell = Join-Path ([Environment]::SystemDirectory) 'cmd.exe'
     $custom = Invoke-Tool $exe ($install + @('--shell', $otherShell)) $secret
     Assert ($custom.ExitCode -eq 0) "Installing the custom shell failed: $($custom.Error)"
@@ -247,7 +249,7 @@ try {
     Stop-Service -Name $hostedProbe
 
     foreach ($attempt in 1..2) {
-        $stopped = Invoke-Device @('stop')
+        $stopped = Invoke-Device @('stop', '--force')
         Assert ($stopped.ExitCode -eq 0) "stop failed: $($stopped.Error)"
     }
     $service = Get-DeviceService $name
@@ -286,12 +288,12 @@ try {
     $first = $service.ProcessId
 
     $restarted = Invoke-Device @('restart')
-    Assert ($restarted.ExitCode -eq 0) "restart failed: $($restarted.Error)"
+    Assert ($restarted.ExitCode -ne 0) 'restart should refuse without a recovery path.'
     $service = Get-DeviceService $name
-    Assert ($service.State -eq 'Running' -and $service.ProcessId -ne $first) 'restart did not start a new process.'
-    Assert (Test-Runtime) 'The runtime does not answer after restart.'
+    Assert ($service.State -eq 'Running' -and $service.ProcessId -eq $first) 'restart changed the service despite refusing.'
+    Assert (Test-Runtime) 'The original runtime no longer answers after restart refused.'
 
-    $stopped = Invoke-Device @('stop')
+    $stopped = Invoke-Device @('stop', '--force')
     Assert ($stopped.ExitCode -eq 0) "stop after restart failed: $($stopped.Error)"
     Start-Sleep -Seconds 6
     Assert ((Get-DeviceService $name).State -eq 'Stopped') 'The service unexpectedly started again after stop.'

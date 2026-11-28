@@ -27,8 +27,9 @@
 //! - Every other command talks to the running runtime over its authenticated local control
 //!   channel; `status` and `peers` fall back to a read-only view when it is not running.
 //! - `decline`, `revoke`, `disable` (a peer's grant or a default) and `approve --reapprove`
-//!   can end the session that carries them. Each first requires
-//!   `remote_safety::require_independent`, before any prompt or control request.
+//!   remove access, possibly that of the session running them. Wherever they run, each first
+//!   explains this and requires `--force` or a yes at a terminal
+//!   (`access_confirmation::require`), before any other prompt or control request.
 //!
 //! The device's endpoint identity serves peers only; every mailbox exchange uses a separate
 //! random transport identity.
@@ -192,11 +193,24 @@ pub enum Command {
         /// Replace an earlier decision for this key with a fresh approval.
         #[arg(long)]
         reapprove: bool,
+        /// Re-approve without asking for confirmation.
+        #[arg(long, requires = "reapprove")]
+        force: bool,
     },
     /// Decline a peer, ending any pairing with it.
-    Decline { peer: String },
+    Decline {
+        peer: String,
+        /// Decline without asking for confirmation.
+        #[arg(long)]
+        force: bool,
+    },
     /// Cut a peer off locally now, then remove it from the network.
-    Revoke { peer: String },
+    Revoke {
+        peer: String,
+        /// Revoke without asking for confirmation.
+        #[arg(long)]
+        force: bool,
+    },
     /// Grant a paired peer a service, or enable it by default.
     Enable {
         /// shell, tcp:PORT, or udp:PORT. Ports forward to loopback on this device.
@@ -208,6 +222,9 @@ pub enum Command {
     Disable {
         service: Service,
         peer: Option<String>,
+        /// Disable without asking for confirmation.
+        #[arg(long)]
+        force: bool,
     },
     /// List persistent grants, temporary exposures, defaults, and exclusions.
     List {
@@ -321,10 +338,18 @@ pub async fn execute(state_dir: &Path, command: Command) -> Result<i32> {
             peer,
             alias,
             reapprove,
+            force,
         } => {
             // A fresh approval ends the earlier pairing and its sessions.
             if reapprove {
-                crate::remote_safety::require_independent(state_dir, "approve --reapprove")?;
+                crate::access_confirmation::require(
+                    &format!(
+                        "Approving {peer} again ends the earlier pairing and its sessions on \
+                         this device, including this one if it is among them. Access returns \
+                         only once a new pairing completes."
+                    ),
+                    force,
+                )?;
             }
             let (peer, suggested_alias) = approve_peer(&dir, &peer).await?;
             let alias = alias.unwrap_or(suggested_alias);
@@ -358,14 +383,28 @@ pub async fn execute(state_dir: &Path, command: Command) -> Result<i32> {
                 println!("Peer is already named {alias} on this device.");
             }
         }
-        Command::Decline { peer } => {
-            crate::remote_safety::require_independent(state_dir, "decline")?;
+        Command::Decline { peer, force } => {
+            crate::access_confirmation::require(
+                &format!(
+                    "Declining {peer} ends any pairing with it and its sessions on this \
+                     device, including this one if it is among them. Getting back in then needs \
+                     another way into this device."
+                ),
+                force,
+            )?;
             let peer = peer_key(&dir, &peer).await?;
             control(&dir, ControlRequest::Decline { peer }).await?;
             println!("Declined locally.");
         }
-        Command::Revoke { peer } => {
-            crate::remote_safety::require_independent(state_dir, "revoke")?;
+        Command::Revoke { peer, force } => {
+            crate::access_confirmation::require(
+                &format!(
+                    "Revoking {peer} ends its sessions on this device now, including this one \
+                     if it is among them, and removes it from the network. It cannot return \
+                     without joining again."
+                ),
+                force,
+            )?;
             let peer = peer_key(&dir, &peer).await?;
             let ControlReply::CutOff {
                 pairing_error,
@@ -384,8 +423,25 @@ pub async fn execute(state_dir: &Path, command: Command) -> Result<i32> {
             }
         }
         Command::Enable { service, peer } => change(&dir, service, peer, true).await?,
-        Command::Disable { service, peer } => {
-            crate::remote_safety::require_independent(state_dir, "disable")?;
+        Command::Disable {
+            service,
+            peer,
+            force,
+        } => {
+            let withdrawn = match &peer {
+                Some(peer) => format!("Disabling {service} for {peer} ends its use of it"),
+                None => format!(
+                    "Disabling the default for {service} withdraws it from every peer without \
+                     its own grant"
+                ),
+            };
+            crate::access_confirmation::require(
+                &format!(
+                    "{withdrawn}, including this session if it depends on that access. Getting \
+                     it back may need another way into this device."
+                ),
+                force,
+            )?;
             change(&dir, service, peer, false).await?;
         }
         Command::List { full } => list(&dir, full).await?,

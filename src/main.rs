@@ -1,3 +1,4 @@
+mod access_confirmation;
 #[cfg(target_os = "macos")]
 #[path = "launch_agent.rs"]
 mod background_service;
@@ -96,6 +97,9 @@ enum RelayGrants {
     Revoke {
         /// The grant identifier shown by 'list'.
         id: String,
+        /// Confirm that the credential will lose access at the relay's next start.
+        #[arg(long)]
+        force: bool,
     },
 }
 
@@ -112,6 +116,9 @@ enum RelayStore {
         /// relay will not serve again.
         #[arg(long = "final")]
         final_: bool,
+        /// Seal without asking for confirmation.
+        #[arg(long, requires = "final_")]
+        force: bool,
     },
     /// Restore a backup into an empty state directory.
     Restore {
@@ -180,7 +187,7 @@ enum Command {
     /// Start this device's installed background service.
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     Start,
-    /// Restart this device's installed background service.
+    /// Refuse a restart when service recovery cannot be verified.
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     Restart,
     #[cfg_attr(
@@ -192,21 +199,25 @@ enum Command {
         doc = "Stop this device's installed background service until it is started or Windows restarts."
     )]
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-    Stop,
+    Stop {
+        /// Stop without asking for confirmation.
+        #[arg(long)]
+        force: bool,
+    },
     /// Update this device's installed background service to the latest release, once it is idle.
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     #[command(
-        after_help = "Downloads the latest public release, checks it, waits until no connection or \
-                      temporary exposure is live, then restarts the service on the new version. \
-                      If the new version does not start, the previous one is restored."
+        after_help = "Queues a worker that checks the latest public release, then waits until no connection or \
+                      temporary exposure is live before restarting the service on the new version. \
+                      If the new version fails its startup check, the worker attempts to restore the previous one."
     )]
     Update,
     /// Check that this program can serve this profile. Run by 'massrelay update' on a download.
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     #[command(hide = true)]
     UpdateSelfCheck,
-    /// Finish a prepared update. Run by 'massrelay update' on Windows.
-    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    /// Finish a prepared update. Run by the detached Windows update worker.
+    #[cfg(windows)]
     #[command(hide = true)]
     UpdateApply {
         /// Finish or undo an interrupted update instead.
@@ -372,23 +383,27 @@ async fn execute(cli: Cli) -> Result<i32> {
         #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         Command::Start => background_service::control(&dir, ServiceAction::Start)?,
         #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-        Command::Restart => {
-            remote_safety::require_independent(&dir, "restart")?;
-            background_service::control(&dir, ServiceAction::Restart)?;
-        }
+        Command::Restart => anyhow::bail!(
+            "MassRelay cannot guarantee recovery if the background service fails to start again. \
+             Nothing was changed. If you have another way in, use 'massrelay stop' then 'massrelay start'"
+        ),
         #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-        Command::Stop => {
-            remote_safety::require_independent(&dir, "stop")?;
+        Command::Stop { force } => {
+            access_confirmation::require(
+                &format!(
+                    "Stopping the background service for {} ends the sessions it carries. \
+                     Peers cannot reach it through MassRelay until the service starts again.",
+                    dir.display()
+                ),
+                force,
+            )?;
             background_service::control(&dir, ServiceAction::Stop)?;
         }
         #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-        Command::Update => {
-            remote_safety::require_independent(&dir, "update")?;
-            return update::run(&dir).await;
-        }
+        Command::Update => return update::run(&dir).await,
         #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         Command::UpdateSelfCheck => return update::self_check(&dir).await,
-        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        #[cfg(windows)]
         Command::UpdateApply { recover } => return update::apply_prepared(&dir, recover).await,
         // `main` hands this to the service manager before any runtime exists.
         #[cfg(windows)]
@@ -408,14 +423,29 @@ async fn execute(cli: Cli) -> Result<i32> {
         Command::RelayGrants(command) => match command {
             RelayGrants::Issue { label } => private_relay::access_issue(&dir, &label)?,
             RelayGrants::List => private_relay::access_list(&dir)?,
-            RelayGrants::Revoke { id } => private_relay::access_revoke(&dir, &id)?,
+            RelayGrants::Revoke { id, force } => {
+                access_confirmation::require(
+                    "Revoking this relay credential prevents it from connecting after the relay restarts.",
+                    force,
+                )?;
+                private_relay::access_revoke(&dir, &id)?;
+            }
         },
         #[cfg(unix)]
         Command::RelayStore(command) => match command {
             RelayStore::Check => private_relay::store_check(&dir)?,
-            RelayStore::Backup { to, final_ } => {
+            RelayStore::Backup { to, final_, force } => {
                 if final_ {
-                    remote_safety::require_independent(&dir, "relay-store backup --final")?;
+                    access_confirmation::require(
+                        &format!(
+                            "A final backup permanently seals the relay store in {}: this \
+                             relay will not serve it again. Access that depends on this relay, \
+                             possibly including this session, cannot count on it until the \
+                             backup is restored.",
+                            dir.display()
+                        ),
+                        force,
+                    )?;
                 }
                 private_relay::store_backup(&dir, &to, final_)?;
             }
@@ -432,7 +462,15 @@ async fn execute(cli: Cli) -> Result<i32> {
             }
             RelayStore::Rotate { confirm } => {
                 anyhow::ensure!(confirm, "pass --confirm to start a new incarnation");
-                remote_safety::require_independent(&dir, "relay-store rotate")?;
+                access_confirmation::require(
+                    &format!(
+                        "Rotating the relay store in {} ends every network on the current \
+                         incarnation, possibly including access this session depends on. Each \
+                         must be created again.",
+                        dir.display()
+                    ),
+                    confirm,
+                )?;
                 private_relay::store_rotate(&dir)?
             }
         },
@@ -451,7 +489,6 @@ fn default_state_dir() -> Result<PathBuf> {
 #[derive(Clone, Copy)]
 enum ServiceAction {
     Start,
-    Restart,
     Stop,
 }
 
@@ -460,7 +497,6 @@ impl ServiceAction {
     fn name(self) -> &'static str {
         match self {
             Self::Start => "start",
-            Self::Restart => "restart",
             Self::Stop => "stop",
         }
     }
@@ -468,7 +504,6 @@ impl ServiceAction {
     fn completed(self) -> &'static str {
         match self {
             Self::Start => "Started",
-            Self::Restart => "Restarted",
             Self::Stop => "Stopped",
         }
     }

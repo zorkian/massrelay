@@ -162,7 +162,7 @@ impl OneShot<'_> {
                      {follow}"
                 );
                 return Ok(format!(
-                    "An update is already queued or running as {target}; no other was started. \
+                    "An update is already queued or running as {target}; no other job was started. \
                      {follow} If it is stuck, remove it with 'launchctl bootout {target}' and \
                      run 'massrelay update' again."
                 ));
@@ -197,12 +197,7 @@ impl OneShot<'_> {
             one_line(&started.stderr)
         );
         Ok(match self.command {
-            Command::Update => format!(
-                "The update now runs in the background as {target}. It waits for every \
-                 connection and temporary exposure on this device to end, including a MassRelay \
-                 shell this command runs in. {follow} While it is still waiting, 'launchctl \
-                 bootout {target}' cancels it."
-            ),
+            Command::Update => format!("Update queued in the background as {target}. {follow}"),
             Command::Install { .. } => {
                 format!("The install now runs in the background as {target}. {follow}")
             }
@@ -232,7 +227,13 @@ impl OneShot<'_> {
         // domain may carry the variables that place a command in a session. The shell
         // removes them and becomes the program; paths reach it as arguments, never as
         // script text.
-        let script = escape_xml(&format!("unset {HOST_ENV} {SSH_ENV}; exec \"$0\" \"$@\""));
+        let worker = match self.command {
+            Command::Update => format!("export {}=1; ", crate::update::QUEUED),
+            Command::Install { .. } => String::new(),
+        };
+        let script = escape_xml(&format!(
+            "unset {HOST_ENV} {SSH_ENV}; {worker}exec \"$0\" \"$@\""
+        ));
         let label = &self.label;
         let name = self.command.name();
         let (confirmed, environment) = match self.command {
@@ -538,9 +539,10 @@ mod tests {
     /// A program that records the shell marker it sees and its arguments.
     fn program(dir: &Path) -> Result<PathBuf> {
         let path = dir.join("massrelay");
+        let worker = crate::update::QUEUED;
         let script = format!(
-            "#!/bin/sh\nprintf '%s\\n' \"${{{HOST_ENV}-removed}}\" \"${{{SSH_ENV}-removed}}\" \
-             \"$@\" > \"$0.seen\"\n"
+            "#!/bin/sh\nset -e\nif [ \"$3\" = update ]; then [ \"${{{worker}:-}}\" = 1 ]; fi\n\
+             printf '%s\\n' \"${{{HOST_ENV}-removed}}\" \"${{{SSH_ENV}-removed}}\" \"$@\" > \"$0.seen\"\n"
         );
         // Written by another process, so that no test thread holds it open for writing when
         // it is run.

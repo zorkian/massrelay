@@ -426,10 +426,8 @@ pub fn control(dir: &Path, action: ServiceAction) -> Result<()> {
         match action {
             ServiceAction::Stop if loaded => unload(&service),
             ServiceAction::Stop => Ok(()),
-            ServiceAction::Start | ServiceAction::Restart if loaded => {
-                kickstart(&service, matches!(action, ServiceAction::Restart))
-            }
-            ServiceAction::Start | ServiceAction::Restart => {
+            ServiceAction::Start if loaded => kickstart(&service),
+            ServiceAction::Start => {
                 {
                     let _lock = cli::claim_owner(&dir)
                         .context("stop the foreground massrelay run first")?;
@@ -847,6 +845,20 @@ impl Managed {
         Ok(printed.success.then_some(printed.stdout))
     }
 
+    fn update_label(&self) -> String {
+        format!("{}.update", self.job.label)
+    }
+
+    pub(crate) fn verify_update_worker(&self) -> Result<()> {
+        let target = format!("{}/{}", self.domain, self.update_label());
+        let printed = bounded(&mut launchctl("print", &target))?;
+        ensure!(
+            printed.success && job_pid(&printed.stdout) == Some(std::process::id()),
+            "could not verify that launchd is running this update as {target}. Nothing was changed"
+        );
+        Ok(())
+    }
+
     /// Run `massrelay update` for this profile with `program`, the installed program the
     /// service starts, as a launchd job of its own, which outlives the calling command and
     /// its shell. At most one such job runs at a time. Returns what to tell the person who
@@ -859,9 +871,22 @@ impl Managed {
             self.job.label,
             program.display()
         );
+        // A job inherits the login domain's environment. Check explicit download
+        // overrides instead of saving potentially secret proxy URLs in a plist.
+        for &name in crate::update::DOWNLOAD_ENV {
+            if let Some(value) = std::env::var_os(name) {
+                let seen = tool("/bin/launchctl", &["getenv", name])?;
+                ensure!(
+                    seen.success
+                        && value.to_str()
+                            == Some(seen.stdout.strip_suffix('\n').unwrap_or(&seen.stdout)),
+                    "{name} differs from the launchd login environment. Nothing was queued"
+                );
+            }
+        }
         update_job::OneShot {
             domain: &self.domain,
-            label: format!("{}.update", self.job.label),
+            label: self.update_label(),
             command: update_job::Command::Update,
             program,
             dir: &self.dir,
@@ -1151,18 +1176,11 @@ fn unload(service: &str) -> Result<()> {
     Ok(())
 }
 
-fn kickstart(service: &str, restart: bool) -> Result<()> {
-    let mut command = Command::new("/bin/launchctl");
-    command.arg("kickstart");
-    if restart {
-        command.arg("-k");
-    }
-    let action = if restart {
-        "restart the LaunchAgent"
-    } else {
-        "start the LaunchAgent"
-    };
-    checked(command.arg(service), action)?;
+fn kickstart(service: &str) -> Result<()> {
+    checked(
+        &mut launchctl("kickstart", service),
+        "start the LaunchAgent",
+    )?;
     Ok(())
 }
 

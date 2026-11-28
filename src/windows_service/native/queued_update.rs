@@ -43,25 +43,24 @@ use super::*;
 use crate::update::Service as _;
 
 const START_REQUIRED: &str = "nothing was queued: the update could not confirm that this \
-    shell may start the service again afterwards. Regular shells, including SSH sessions, \
-    normally may not. If the service runs as an administrator, open \
-    'massrelay shell DEVICE --elevated' from a peer and run 'massrelay update' there, or run \
-    it in an elevated PowerShell on this device under the account that installed the service";
+    account can start the service. Run 'massrelay update' from an elevated local PowerShell \
+    under the account that installed the service";
 
 /// Set for a queued update alone: its input is the gate it waits at before doing anything.
 /// A queued install has `installer::QUEUED` for the same.
-const GATE: &str = "MASSRELAY_QUEUED_UPDATE";
+const GATE: &str = crate::update::QUEUED;
 /// How long a queued update waits for a queuing command that is neither done nor gone.
 const ACTIVATION_LIMIT: Duration = Duration::from_secs(30);
 
 /// For `massrelay update` to call before it does anything. A queued update returns once the
 /// command that queued it has activated it, and fails if that does not happen. Any other
 /// update returns at once.
-pub fn wait_for_activation() -> Result<()> {
+pub fn wait_for_activation() -> Result<bool> {
     if env::var_os(GATE).is_none() {
-        return Ok(());
+        return Ok(false);
     }
-    super::super::await_activation(io::stdin(), ACTIVATION_LIMIT).map(drop)
+    super::super::await_activation(io::stdin(), ACTIVATION_LIMIT)?;
+    Ok(true)
 }
 
 /// For `massrelay install` to call before it reads anything. A queued install waits to be
@@ -424,7 +423,10 @@ mod tests {
         if env::var_os(GATE).is_none() {
             return Ok(());
         }
-        wait_for_activation()?;
+        ensure!(
+            wait_for_activation()?,
+            "the activated worker was not recognized"
+        );
         ensure!(
             env::var_os(crate::private::HOST_ENV).is_none(),
             "the shell's marker was kept"

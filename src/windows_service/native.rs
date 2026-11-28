@@ -410,8 +410,10 @@ fn register(
             )?),
         };
         annotate(service, &mut description)?;
-        // A running service takes up its new registration by restarting.
-        stop(service)?;
+        // A service that was stopped only needs a start.
+        if previous.as_ref().is_some_and(|(_, running)| *running) {
+            stop(service)?;
+        }
         start(service)?;
         if let Some(serves) = serves {
             serves(Some(Path::new(&binary))).context("the new service did not come up")?;
@@ -493,17 +495,12 @@ pub fn control(dir: &Path, action: ServiceAction) -> Result<()> {
             | match action {
                 ServiceAction::Start => SERVICE_START,
                 ServiceAction::Stop => SERVICE_STOP,
-                ServiceAction::Restart => SERVICE_START | SERVICE_STOP,
             };
         let Some(service) = open(&manager, &wide(&name)?, access)? else {
             bail!("no installed service for this profile. Run massrelay install first");
         };
         match action {
             ServiceAction::Stop => stop(&service),
-            ServiceAction::Restart => {
-                stop(&service)?;
-                start(&service)
-            }
             ServiceAction::Start => {
                 if state(&service)?.dwCurrentState == SERVICE_STOPPED {
                     let _lock = cli::claim_owner(Path::new(&dir))
@@ -2052,36 +2049,21 @@ mod service_fixture {
                 .write_all(b"Remove-Item Env:MASSRELAY_SHELL_HOST\r")
                 .await?;
 
-            let cli = format!(
-                "& '{}' --state-dir '{}'",
-                hosted.program.display(),
-                hosted.state.display()
+            let command = format!("{install} --yes");
+            output.clear();
+            writer
+                .write_all(format!("{command}; \"RECONFIGURE-$LASTEXITCODE.\"\r").as_bytes())
+                .await?;
+            shown(&mut reader, &mut output, "RECONFIGURE-1.").await?;
+            ensure!(
+                screen(&output).contains("Nothingwaschanged"),
+                "{command} did not report an unchanged service"
             );
-            for (index, command) in [
-                format!("{install} --yes"),
-                format!("{cli} restart"),
-                format!("{cli} stop"),
-                format!("{cli} update"),
-                format!("{cli} uninstall --yes"),
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                output.clear();
-                writer
-                    .write_all(format!("{command}; \"CHECK{index}-$LASTEXITCODE.\"\r").as_bytes())
-                    .await?;
-                shown(&mut reader, &mut output, &format!("CHECK{index}-1.")).await?;
-                ensure!(
-                    screen(&output).contains("Nothingwaschanged"),
-                    "{command} did not report an unchanged service"
-                );
-                ensure!(
-                    crate::update::Service::state(&managed(&hosted.state)?)?
-                        == crate::update::Manager::Running(hosted.service_process),
-                    "{command} changed the running service"
-                );
-            }
+            ensure!(
+                crate::update::Service::state(&managed(&hosted.state)?)?
+                    == crate::update::Manager::Running(hosted.service_process),
+                "{command} changed the running service"
+            );
         }
         // The session ends here, with whatever still runs on its console.
         drop(pty);

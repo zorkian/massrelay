@@ -93,22 +93,21 @@ On Linux and macOS, shells run with the MassRelay account's usual permissions. O
 
 ## Keep MassRelay running
 
-After creating or joining a network, stop any foreground `massrelay run` and run `massrelay install` to start a background service and set up SSH. Use `massrelay start`, `massrelay stop`, and `massrelay restart` to manage it. Linux uses a systemd user unit. macOS uses a LaunchAgent in your login session.
+After creating or joining a network, stop any foreground `massrelay run` and run `massrelay install` to start a background service and set up SSH. Use `massrelay start` and `massrelay stop` to manage it. `massrelay restart` refuses before stopping the service because MassRelay cannot guarantee it will come back. If you have another way in, use stop followed by start. Linux uses a systemd user unit. macOS uses a LaunchAgent in your login session.
 
-From a detected remote session, MassRelay refuses `stop`, `restart`, and `uninstall` before they can cut the connection. A first install can start a new service while leaving system SSH alone. A remote reinstall can keep the running service and refresh SSH setup only if it can do so without replacing the service or reloading OpenSSH.
-Final relay backups and relay store rotation also require a console or access route independent of MassRelay.
+Commands that deliberately remove access explain the consequence and require confirmation. Use `--force` with `stop` to confirm it explicitly in a script. Only do this when you can reach the machine without the service.
 
-Session checks use environment and process information. They can refuse a local terminal multiplexer, and can't identify every detached job or remote desktop route. Starting a command through a scheduler does not give you a separate connection to the machine.
+Install can start a new service or keep a running one. If it would replace the running service, it refuses before making changes. An install from a detected remote session can register or start a stopped service while leaving the system SSH server alone.
 
 `install` lists the service and SSH changes it plans to make and asks before making them. Pass `-y` or `--yes` to skip that question, which you must do when there's no terminal to answer it. Changes to the system SSH server may still need `sudo`, a password, or other operating system approval, which `--yes` doesn't skip. If no usable system SSH server is found, the list says so, and `install` sets up the service and this account's SSH aliases without inbound SSH.
 
 From a paired device with a shell grant, use `ssh mr-PEER` or `ssh massrelay-PEER`. MassRelay carries the connection to the host's system OpenSSH server. That server controls login, shell startup, and SSH features. The setup adds an account-specific key file for these loopback logins alongside the current files. Direct SSH keeps its existing configuration. If you change the server's `AuthorizedKeysFile` paths, rerun `massrelay install` to refresh the loopback rule.
 
-After upgrading an earlier MassRelay installation, rerun `massrelay install` on the destination to configure its system SSH server. Use a local terminal, direct SSH, or a built-in `massrelay shell` until that setup is done. System OpenSSH must already be running, reachable on IPv4 loopback, and have an Ed25519 host key.
+When an upgrade requires a change to the system SSH server, run `massrelay install` with the MassRelay service stopped and from an independent route that can tolerate an SSH server reload. System OpenSSH must already be running, reachable on IPv4 loopback, and have an Ed25519 host key.
 
 On Windows, open an elevated PowerShell under the same account that enrolled the device. Run `massrelay install --allow-administrator`, confirm the changes, and enter the account password at the prompt. With `--password-stdin`, also pass `--yes`. The service starts before sign-in and uses Windows PowerShell by default. Use an elevated local terminal for service controls, and rerun `install` if the password changes. Stop the service before rerunning `install.ps1` to upgrade the binary.
 
-To remove the service and MassRelay's SSH setup, run `massrelay uninstall` from a local terminal. It lists the removals and asks first, with the same `--yes` option. Your enrollment, device keys, logs, the program, and your own SSH settings stay, as do the records that stop an old SSH alias from naming another device. The `Include` that `install` added to `~/.ssh/config` is removed with the last profile that needs it. Files that were changed since `install` wrote them are left in place and listed. If a removal fails partway, run `uninstall` again.
+To remove the service and MassRelay's SSH setup, run `massrelay uninstall` after stopping the profile from an access route independent of MassRelay. It lists the removals and asks first, with the same `--yes` option. Your enrollment, device keys, logs, the program, and your own SSH settings stay, as do the records that stop an old SSH alias from naming another device. The `Include` that `install` added to `~/.ssh/config` is removed with the last profile that needs it. Files that were changed since `install` wrote them are left in place and listed. If a removal fails partway, run `uninstall` again.
 
 ## See what's happening
 
@@ -127,7 +126,7 @@ Diagnostics come from the operating system. Entries marked `[audit]` come from M
 Use `massrelay rename NEW_NAME` to change how this device introduces itself to peers. They learn the new name the next time you connect after mutual approval. Use `massrelay rename PEER NEW_NAME` to change a local alias using the peer's current alias or exact endpoint ID. Both forms preserve permissions and live connections.
 
 Use `massrelay decline PEER` to end a pairing. Use `massrelay revoke PEER` to cut off access immediately on this device and remove the peer from the network once membership syncs.
-MassRelay refuses `decline`, `revoke`, `disable`, and `approve --reapprove` from a detected remote session because they can withdraw the access carrying it.
+These commands, `disable`, and `approve --reapprove` ask for confirmation because they can withdraw access. Pass `--force` to confirm that change in a script.
 
 ## What the relay can see
 
@@ -137,9 +136,9 @@ The relay also hosts an encrypted mailbox for membership and invites. It can see
 
 ## Update MassRelay
 
-From a console or access route independent of MassRelay, run `massrelay update` to download and check the latest release, wait for active MassRelay sessions to finish, then restart the installed service. If the new daemon fails to start, the updater restores the previous binary when it can do so safely. Detected remote sessions are refused before the update starts because its local health check cannot verify that you can reconnect. On Windows, the account running the update needs permission to start the installed service.
+Run `massrelay update` from a local console that stays available if MassRelay stops. The command refuses from remote sessions because a local startup check cannot prove peers can reconnect. It queues an independent worker that downloads and checks the release, waits for MassRelay sessions and temporary exposures to end, and restarts the installed service. The command prints where to check progress. If the new service fails its startup check, the worker attempts to restore the previous binary. On Windows, the account running the update needs permission to start the installed service.
 
-The command needs a release it can download without a GitHub account. To bring an older installation up to a version that supports `update`, rerun the installer and restart the service. If an update was interrupted, rerun `massrelay update` to resume recovery.
+The command needs a release it can download without a GitHub account. To bring an older installation up to a version that supports `update`, use an independent access route to stop the service, then rerun the installer. If an update was interrupted, rerun `massrelay update` to resume recovery.
 
 If you're upgrading from relay-managed membership in v0.4.0 or earlier, create a new network using the setup above.
 

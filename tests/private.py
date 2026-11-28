@@ -169,6 +169,31 @@ def _exercise(binary, root, processes):
                 output.extend(os.read(master, 65536))
         raise AssertionError(bytes(output))
 
+    def type_line(master, line, until):
+        """Type into a live shell and return what it shows, through `until`."""
+        os.write(master, line.encode() + b"\r")
+        output = bytearray()
+        deadline = time.monotonic() + 30
+        while until not in output:
+            assert time.monotonic() < deadline, (line, bytes(output))
+            if select.select([master], [], [], 0.1)[0]:
+                output.extend(os.read(master, 65536))
+        return bytes(output)
+
+    def session_ends(proc, master):
+        """Drain a shell's terminal until the removal of its access ends it."""
+        output = bytearray()
+        deadline = time.monotonic() + 45
+        while proc.poll() is None:
+            assert time.monotonic() < deadline, bytes(output)
+            if select.select([master], [], [], 0.1)[0]:
+                try:
+                    output.extend(os.read(master, 65536))
+                except OSError:
+                    break
+        assert proc.wait(timeout=45) != 0, bytes(output)
+        os.close(master)
+
     def process_gone(pid):
         try:
             os.kill(pid, 0)
@@ -341,43 +366,62 @@ def _exercise(binary, root, processes):
     # Try to cut the operator's only session from inside it, including after env cleanup.
     guarded, master, _ = open_shell("b", "alice")
     try:
-        commands = [
-            ("restart",), ("stop",), ("uninstall", "--yes"), ("update",),
-            ("decline", "bob"), ("revoke", "bob"), ("disable", "shell", "bob"),
-            ("disable", "shell"), ("approve", "bob", "--reapprove"),
-        ]
+        status_line = "; printf 'STATUS_%s\\n' \"$?\""
+
+        def declined(command, redirect="", answer=None):
+            line = shlex.join(command) + redirect + status_line
+            if answer is None:
+                shown = type_line(master, line, b"STATUS_1\r\n")
+            else:
+                shown = type_line(master, line, b"Proceed? [y/N] ")
+                shown += type_line(master, answer, b"STATUS_1\r\n")
+            assert b"Nothing was changed" in shown, (command, shown)
+
+        type_line(master, "unset MASSRELAY_SHELL_HOST" + status_line, b"STATUS_0\r\n")
+        granted, paired = cli("a", "list").stdout, peers("a")
+        # A restart without a recovery path leaves the original session connected.
+        declined(args("a", "restart"))
+        declined(args("a", "update"))
+        declined(args("a", "uninstall", "--yes"))
+        # These remove access on purpose, so each needs explicit consent wherever it runs.
         denied_backup = root / "denied-backup"
-        commands = [args("a", *command) for command in commands] + [
-            args("relay", "relay-store", "backup", "--final", "--to", str(denied_backup)),
-            args("relay", "relay-store", "rotate", "--confirm"),
-        ]
-        script = "unset MASSRELAY_SHELL_HOST; "
-        for command in commands:
-            script += shlex.join(command) + " || test \"$?\" = 1 || exit 8; "
-        script += "printf '%s%s\\n' ACCESS_ STILL_WORKS; exit 0\r"
-        os.write(master, script.encode())
-        received = bytearray()
-        deadline = time.monotonic() + 30
-        while time.monotonic() < deadline:
-            if not select.select([master], [], [], 1)[0]:
-                if guarded.poll() is not None:
-                    break
-                continue
-            try:
-                chunk = os.read(master, 65536)
-            except OSError:
-                break
-            if not chunk:
-                break
-            received.extend(chunk)
-        assert guarded.wait(timeout=5) == 0, bytes(received)
-        assert b"ACCESS_STILL_WORKS" in received, bytes(received)
-        assert received.count(b"Nothing was changed") == len(commands), bytes(received)
+        removals = [
+            args("a", *command) for command in [
+                ("stop",), ("decline", "bob"), ("revoke", "bob"),
+                ("disable", "shell", "bob"), ("disable", "shell"),
+                ("approve", "bob", "--reapprove"),
+            ]
+        ] + [args("relay", "relay-store", "backup", "--final", "--to", str(denied_backup))]
+        for command in removals:
+            declined(command, redirect=" </dev/null")
+            declined(command, answer="n")
+        assert (cli("a", "list").stdout, peers("a")) == (granted, paired)
         assert not denied_backup.exists()
+        type_line(master, "printf '%s%s\\n' ACCESS_ STILL_WORKS", b"ACCESS_STILL_WORKS\r\n")
+        # An accepted removal ends the very session that asked for it.
+        type_line(master, shlex.join(args("a", "disable", "shell", "bob")), b"Proceed? [y/N] ")
+        os.write(master, b"y\r")
+        session_ends(guarded, master)
     finally:
-        os.close(master)
         stop(guarded)
+    terminal("b", "alice", False)
+    cli("a", "enable", "shell", "bob")
     terminal("b", "alice", True)
+
+    # --force removes access from inside the session too, and a new session works once the
+    # access is restored.
+    for command in [("decline", "bob"), ("approve", "bob", "--reapprove")]:
+        doomed, master, _ = open_shell("b", "alice")
+        try:
+            os.write(master, shlex.join(args("a", *command, "--force")).encode() + b"\r")
+            session_ends(doomed, master)
+        finally:
+            stop(doomed)
+        if command[0] == "decline":
+            terminal("b", "alice", False)
+            cli("a", "approve", "bob", "--reapprove", "--force")
+        cli("a", "enable", "shell", "bob")
+        terminal("b", "alice", True)
 
     echo_target, other_target = TcpTarget(echo), TcpTarget(echo)
     tcp_service, other_service = f"tcp:{echo_target.port}", f"tcp:{other_target.port}"
@@ -403,7 +447,7 @@ def _exercise(binary, root, processes):
             datagram = os.urandom(size)
             sender.sendto(datagram, ("127.0.0.1", local))
             assert sender.recv(65536) == datagram
-    cli("a", "disable", udp_service, "bob")
+    cli("a", "disable", udp_service, "bob", "--force")
     assert datagrams.wait(timeout=20) == 1
     refused("b", "alice", udp_service)
 
@@ -411,10 +455,10 @@ def _exercise(binary, root, processes):
     refused("b", "alice", other_service)
     cli("a", "enable", other_service)
     assert forward("b", "alice", other_service, b"default").stdout == b"default"
-    cli("a", "disable", other_service, "bob")
+    cli("a", "disable", other_service, "bob", "--force")
     refused("b", "alice", other_service)
     assert f"Excluded from default: {other_service} for {b}" in status("a")
-    cli("a", "disable", "shell", "bob")
+    cli("a", "disable", "shell", "bob", "--force")
     terminal("b", "alice", False)
     cli("a", "enable", "shell", "bob")
     terminal("b", "alice", True)
@@ -581,9 +625,13 @@ def _exercise(binary, root, processes):
     session = popen("b", "connect", "alice", tcp_service)
     session.stdin.write(b"live\0\xff")
     assert read_exactly(session.stdout, 6) == b"live\0\xff"
-    cut = cli("a", "revoke", "bob")
-    assert "Cut off locally" in cut.stdout, cut
-    assert b not in peers("a")
+    doomed, master, _ = open_shell("b", "alice")
+    try:
+        os.write(master, shlex.join(args("a", "revoke", "bob", "--force")).encode() + b"\r")
+        session_ends(doomed, master)
+    finally:
+        stop(doomed)
+    eventually(lambda: b not in peers("a"), "a drops the revoked peer")
     assert session.wait(timeout=20) == 1, "the open session ended at the cutoff"
     eventually(lambda: not shows_connection("a", "inbound", "bob", tcp_service), "cut connection gone")
     # A cut-off peer's dial is closed by the destination during the pairing exchange; the
@@ -597,6 +645,22 @@ def _exercise(binary, root, processes):
     terminal("b", "alice", False)
     eventually(lambda: b not in peers("c"), "c drops b from the peer list", seconds=60)
     eventually(lambda: "this device was removed" in status("b"), "b learns its removal", seconds=60)
+
+    # ------------------------------------------------ sealing and rotating a relay
+    # Neither happens without its consent flag; with it, no terminal is needed.
+    sealed = root / "sealed-backup"
+    final = ("relay-store", "backup", "--final", "--to", str(sealed))
+    unconfirmed = cli("other-relay", *final, check=False)
+    assert unconfirmed.returncode == 1 and "Nothing was changed" in unconfirmed.stderr
+    assert not sealed.exists()
+    cli("other-relay", "relay-store", "check")
+    cli("other-relay", *final, "--force")
+    assert json.loads((sealed / "manifest.json").read_text())["complete"] is True
+    before_rotate = cli("other-relay", "relay-info").stdout
+    assert cli("other-relay", "relay-store", "rotate", check=False).returncode == 2
+    assert cli("other-relay", "relay-info").stdout == before_rotate
+    cli("other-relay", "relay-store", "rotate", "--confirm")
+    assert cli("other-relay", "relay-info").stdout != before_rotate
 
     # --------------------------------- halt on a relay serving another incarnation
     # A periodic backup is never complete, so restoring it keeps the relay identity and

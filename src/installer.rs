@@ -21,10 +21,7 @@ use sha2::{Digest, Sha256};
 
 #[cfg(windows)]
 use crate::windows_service::InstallOptions;
-use crate::{
-    private::{cli, pairing::Owner},
-    ssh_install,
-};
+use crate::{private::cli, ssh_install};
 
 use crate::{
     background_service as service, host_ssh,
@@ -209,7 +206,7 @@ pub async fn install(
         dir.display()
     );
     let dir = ssh_install::canonical(dir)?;
-    let independent = crate::remote_safety::is_independent()?;
+    let independent = crate::remote_safety::is_independent().unwrap_or(false);
     if handoff.is_some() {
         ensure!(
             independent,
@@ -257,20 +254,53 @@ async fn confirmed(
     independent: bool,
 ) -> Result<()> {
     let session = carried(dir, "install").await?;
-    if let Some(session) = &session {
-        plan.daemon.carried_by(&session.runtime)?;
+    let running = if let Some(session) = &session {
+        Some(session.runtime.clone())
+    } else if plan.daemon.registers_new() {
+        None
+    } else {
+        let host = update::installed_service(dir)?;
+        match host.service().state()? {
+            update::Manager::Running(pid) => {
+                let runtime = tokio::time::timeout(
+                    crate::wire::RPC_TIMEOUT,
+                    update::identify(&dir.join(cli::DIR_NAME)),
+                )
+                .await
+                .context("identify the running service before installing")??;
+                ensure!(
+                    runtime.pid == pid,
+                    "the running service could not be verified; nothing was changed"
+                );
+                Some(runtime)
+            }
+            update::Manager::Stopped => None,
+            update::Manager::Pending(state) => {
+                anyhow::bail!(
+                    "the service is {state}; retry once it is running normally or stopped. Nothing was changed"
+                );
+            }
+        }
+    };
+    if let Some(runtime) = &running {
+        plan.daemon.carried_by(runtime)?;
+        ensure!(
+            plan.daemon.keeps() && is_this_program(runtime, &std::env::current_exe()?),
+            "install would replace the running service and MassRelay cannot verify recovery. \
+             Nothing was changed. Apply registration changes when the service is stopped and \
+             you have another route to the machine"
+        );
     }
-    // A fresh registration can start a new profile without touching a working
-    // service. The shared SSH server still has to be left alone.
-    let starts_new = !independent
-        && session.is_none()
-        && plan.daemon.registers_new()
+    // Starting a stopped or new service cannot replace a working runtime.
+    // The shared SSH server still has to be left alone.
+    let starts_stopped = !independent
+        && running.is_none()
         && !dir
             .join(cli::DIR_NAME)
             .join(runtime::CONTROL.marker)
             .try_exists()?;
     ensure!(
-        independent || plan.daemon.keeps() || starts_new,
+        independent || plan.daemon.keeps() || starts_stopped,
         "unsafe to install from this session: the background service may have to restart, and \
          MassRelay cannot verify that you can reconnect. Nothing was changed"
     );
@@ -279,7 +309,7 @@ async fn confirmed(
             .as_ref()
             .is_some_and(|session| handed_over(plan.daemon.keeps(), session.ssh, cfg!(windows)));
     let approval = plan.approval();
-    let host_changes = if starts_new {
+    let host_changes = if starts_stopped {
         "Leave the system SSH server as it is. Inbound SSH setup requires a console \
          or access route independent of MassRelay."
             .into()
@@ -336,11 +366,12 @@ async fn confirmed(
         // SAFETY: ignoring a signal installs no handler.
         unsafe { libc::signal(libc::SIGHUP, libc::SIG_IGN) };
     }
-    if !independent {
-        // Check and apply the SSH part before writing aliases or touching the service.
-        // Windows can restart the shared sshd even when keeping MassRelay.
-        if !starts_new {
-            set_up_host(plan.host, true)?;
+    if !independent || running.is_some() {
+        // Check the SSH part before writing aliases or touching the service.
+        // A reinstall while the service is running cannot reload shared sshd.
+        if !starts_stopped {
+            set_up_host(plan.host, true)
+                .context("install can refresh SSH only without reloading the shared server while a service or remote session is active")?;
         }
         let installed = plan.daemon.apply()?;
         return register(dir, &installed);
@@ -385,6 +416,10 @@ async fn finish(dir: &Path, plan: Plan, handoff: Handoff) -> Result<()> {
         .context("identify the running MassRelay service")??;
         plan.daemon.carried_by(&runtime)?;
     }
+    ensure!(
+        plan.daemon.keeps(),
+        "the queued install would replace the service and MassRelay cannot verify recovery. Nothing was changed"
+    );
     ensure!(
         plan.approval() == handoff.approval,
         "what this install would do is no longer what was confirmed, so nothing was changed. \
@@ -446,15 +481,14 @@ fn set_up_host(host: Result<host_ssh::InstallPlan, String>, retain_server: bool)
 }
 
 pub async fn uninstall(dir: &Path, confirmation: Confirmation) -> Result<()> {
-    crate::remote_safety::require_independent(dir, "uninstall")?;
     let dir = ssh_install::canonical(dir)?;
     let daemon = service::plan_uninstall(&dir)?;
     let host = host_ssh::plan_uninstall(&dir)?;
     let client = ssh_install::plan_uninstall(&dir)?;
     confirmation.ask(&listing(
         &format!(
-            "Uninstalling MassRelay for {} keeps its enrollment, device keys, logs and \
-             program. It will:",
+            "Uninstalling MassRelay for {} can disconnect peers and remove their way back in. \
+             It keeps enrollment, device keys, logs and the program. It will:",
             dir.display()
         ),
         &[
@@ -470,17 +504,21 @@ pub async fn uninstall(dir: &Path, confirmation: Confirmation) -> Result<()> {
         ],
     ))?;
 
-    ensure!(
-        carried(&dir, "uninstall").await?.is_none(),
-        "this session is carried by MassRelay and would end during this command. Run \
-         'massrelay uninstall' from a local terminal or another kind of remote session"
-    );
-    // First, so that no service is left running to write what is removed next.
+    // A crash can leave a control marker behind. The profile lock checks for a
+    // live owner and prevents one from starting during removal.
+    let profile = dir.join(cli::DIR_NAME);
+    let _stopped = if profile.is_dir() {
+        Some(cli::claim_owner(&dir).context(
+            "uninstall requires a stopped profile. If it is running, stop it from \
+             an access route independent of MassRelay. Nothing was changed",
+        )?)
+    } else {
+        None
+    };
     daemon.apply().context(
         "the background service was not removed, so its SSH setup was left in place. Correct \
          this and run 'massrelay uninstall' again",
     )?;
-    let _stopped = stopped_runtime(&dir)?;
     // Neither removal depends on the other, so one failing does not strand the other.
     both(
         host.apply()
@@ -579,17 +617,6 @@ pub(crate) const NOT_THE_SERVICE: &str = "this session depends on a MassRelay ru
     is not this profile's installed service (such as 'massrelay run'), which an install would \
     have to stop, ending the session. Nothing was changed. Run 'massrelay install' from a \
     local terminal or another kind of remote session";
-
-/// Hold the profile so that no runtime can start while its SSH files are removed.
-fn stopped_runtime(state_dir: &Path) -> Result<Option<Owner>> {
-    if !state_dir.join(cli::DIR_NAME).is_dir() {
-        return Ok(None);
-    }
-    cli::claim_owner(state_dir).map(Some).context(
-        "the service was removed, but this profile is still running. Stop 'massrelay run', \
-         then run 'massrelay uninstall' again",
-    )
-}
 
 /// Report every failure of two independent steps.
 fn both(first: Result<()>, second: Result<()>) -> Result<()> {

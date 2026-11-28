@@ -1,32 +1,10 @@
-//! Refuse changes that could strand an operator when the command depends on remote access.
+//! Detect sessions where the installer should leave the shared SSH server alone.
 
-use std::{collections::HashSet, env, path::Path};
+use std::{collections::HashSet, env};
 
 use anyhow::{Context, Result, ensure};
 
-pub(crate) fn require_independent(dir: &Path, action: &str) -> Result<()> {
-    require_origin(dir, action, false)
-}
-
-/// The Windows updater intentionally starts its helper as a child and exits.
-pub(crate) fn require_independent_update_helper(dir: &Path) -> Result<()> {
-    require_origin(dir, "update-apply", cfg!(windows))
-}
-
-fn require_origin(dir: &Path, action: &str, skip_launching_program: bool) -> Result<()> {
-    ensure!(
-        independent(skip_launching_program)?,
-        "unsafe to run 'massrelay {action}' from this session: it could cut off access to {}. Nothing was changed. Use a console or access route that will stay available independently of MassRelay.",
-        dir.display()
-    );
-    Ok(())
-}
-
 pub(crate) fn is_independent() -> Result<bool> {
-    independent(false)
-}
-
-fn independent(skip_launching_program: bool) -> Result<bool> {
     if [
         crate::private::HOST_ENV,
         crate::private::SSH_ENV,
@@ -42,7 +20,7 @@ fn independent(skip_launching_program: bool) -> Result<bool> {
     {
         return Ok(false);
     }
-    Ok(!in_remote_session(skip_launching_program).context(
+    Ok(!in_remote_session().context(
         "cannot establish that this command is independent of remote access. Nothing was changed",
     )?)
 }
@@ -51,7 +29,6 @@ fn remote_ancestor(
     mut process: impl FnMut(u32) -> Result<Option<(u32, String)>>,
     mut pid: u32,
     executable: &str,
-    skip_launching_program: bool,
 ) -> Result<bool> {
     let mut visited = HashSet::new();
     let (mut parent, _) = process(pid)?.context("could not identify this command's process")?;
@@ -60,18 +37,12 @@ fn remote_ancestor(
         if parent == 0 {
             return Ok(false);
         }
-        let first = visited.len() == 1;
-        let Some((next, name)) = process(parent)? else {
-            if first && skip_launching_program {
-                // The launcher is expected to exit during the Windows update handoff.
-                return Ok(false);
-            }
-            anyhow::bail!("could not identify parent process {parent}");
-        };
+        let (next, name) = process(parent)?
+            .with_context(|| format!("could not identify parent process {parent}"))?;
         let name = name.trim_end_matches(".exe");
         let massrelay = name.eq_ignore_ascii_case(executable) || name == "massrelay";
         let service = name.split_once(": ").map_or(name, |(service, _)| service);
-        if (massrelay && !(skip_launching_program && first))
+        if massrelay
             || matches!(
                 service,
                 "sshd"
@@ -109,7 +80,7 @@ fn executable() -> Result<String> {
 }
 
 #[cfg(target_os = "linux")]
-fn in_remote_session(skip_launching_program: bool) -> Result<bool> {
+fn in_remote_session() -> Result<bool> {
     let groups = std::fs::read_to_string("/proc/self/cgroup").context("read the control group")?;
     if groups
         .lines()
@@ -121,7 +92,7 @@ fn in_remote_session(skip_launching_program: bool) -> Result<bool> {
     }
     let pid = std::process::id();
     let (_, name) = linux_process(pid)?.context("read this command's process name")?;
-    remote_ancestor(linux_process, pid, &name, skip_launching_program)
+    remote_ancestor(linux_process, pid, &name)
 }
 
 #[cfg(target_os = "linux")]
@@ -148,7 +119,7 @@ fn linux_process(pid: u32) -> Result<Option<(u32, String)>> {
 }
 
 #[cfg(target_os = "macos")]
-fn in_remote_session(skip_launching_program: bool) -> Result<bool> {
+fn in_remote_session() -> Result<bool> {
     use std::{
         io,
         mem::{MaybeUninit, size_of},
@@ -188,11 +159,11 @@ fn in_remote_session(skip_launching_program: bool) -> Result<bool> {
     let pid = std::process::id();
     // The kernel truncates both command names the same way.
     let (_, name) = process(pid)?.context("read this command's process name")?;
-    remote_ancestor(process, pid, &name, skip_launching_program)
+    remote_ancestor(process, pid, &name)
 }
 
 #[cfg(windows)]
-fn in_remote_session(skip_launching_program: bool) -> Result<bool> {
+fn in_remote_session() -> Result<bool> {
     use std::{collections::HashMap, io, mem::size_of};
 
     use windows_sys::Win32::{
@@ -256,12 +227,11 @@ fn in_remote_session(skip_launching_program: bool) -> Result<bool> {
         |pid| Ok(processes.get(&pid).cloned()),
         std::process::id(),
         &executable()?,
-        skip_launching_program,
     )
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-fn in_remote_session(_: bool) -> Result<bool> {
+fn in_remote_session() -> Result<bool> {
     Ok(true)
 }
 
@@ -274,14 +244,8 @@ mod tests {
         processes: &HashMap<u32, (u32, String)>,
         pid: u32,
         executable: &str,
-        helper: bool,
     ) -> Result<bool> {
-        remote_ancestor(
-            |pid| Ok(processes.get(&pid).cloned()),
-            pid,
-            executable,
-            helper,
-        )
+        remote_ancestor(|pid| Ok(processes.get(&pid).cloned()), pid, executable)
     }
 
     #[test]
@@ -293,30 +257,15 @@ mod tests {
             (3, (2, "sh".into())),
             (2, (1, "sshd-session".into())),
         ]);
-        assert!(ancestor(&processes, 5, "massrelay", false)?);
+        assert!(ancestor(&processes, 5, "massrelay")?);
         processes.get_mut(&2).unwrap().1 = "massrelay.exe".into();
-        assert!(ancestor(&processes, 5, "massrelay", false)?);
+        assert!(ancestor(&processes, 5, "massrelay")?);
         processes.get_mut(&2).unwrap().1 = "login".into();
-        assert!(!ancestor(&processes, 5, "massrelay", false)?);
+        assert!(!ancestor(&processes, 5, "massrelay")?);
         processes.get_mut(&2).unwrap().1 = "tmux: server".into();
-        assert!(ancestor(&processes, 5, "massrelay", false)?);
+        assert!(ancestor(&processes, 5, "massrelay")?);
         processes.remove(&2);
-        assert!(ancestor(&processes, 5, "massrelay", false).is_err());
-        Ok(())
-    }
-
-    #[test]
-    fn update_helper_only_exempts_its_launching_program() -> Result<()> {
-        let mut processes = HashMap::from([
-            (1, (0, "init".into())),
-            (5, (4, "helper.exe".into())),
-            (4, (3, "massrelay.exe".into())),
-            (3, (1, "powershell.exe".into())),
-        ]);
-        assert!(ancestor(&processes, 5, "helper", false)?);
-        assert!(!ancestor(&processes, 5, "helper", true)?);
-        processes.get_mut(&3).unwrap().1 = "sshd.exe".into();
-        assert!(ancestor(&processes, 5, "helper", true)?);
+        assert!(ancestor(&processes, 5, "massrelay").is_err());
         Ok(())
     }
 
@@ -328,7 +277,7 @@ mod tests {
             (4, (3, "powershell.exe".into())),
             (3, (2, "explorer.exe".into())),
         ]);
-        assert!(!ancestor(&processes, 5, "massrelay", false)?);
+        assert!(!ancestor(&processes, 5, "massrelay")?);
         Ok(())
     }
 }

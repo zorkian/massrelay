@@ -342,6 +342,16 @@ fn start_detached(
     let mut command = user_manager("systemd-run");
     command.args(["--collect", "--unit", unit]);
     command.args(["--property=Type=exec", "--property", &unset]);
+    if arguments == ["update"] {
+        for name in ["HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME"]
+            .into_iter()
+            .chain(crate::update::DOWNLOAD_ENV.iter().copied())
+        {
+            if env::var_os(name).is_some() {
+                command.arg(format!("--setenv={name}"));
+            }
+        }
+    }
     for (name, value) in environment {
         let mut setting = OsString::from(format!("--setenv={name}="));
         setting.push(value);
@@ -392,7 +402,8 @@ fn register(
     write_unit(&path, contents.as_bytes())?;
     let applied = (|| {
         systemctl(&["daemon-reload"])?;
-        systemctl(&["restart", &unit])?;
+        let action = if was_active { "restart" } else { "start" };
+        systemctl(&[action, &unit])?;
         systemctl(&["enable", &unit])?;
         if let Some(serves) = serves {
             serves(Some(&binary)).context("the new service did not come up")?;
@@ -799,15 +810,34 @@ pub struct Managed {
 }
 
 impl Managed {
+    fn update_unit(&self) -> String {
+        self.unit
+            .replacen("massrelay-client", "massrelay-update", 1)
+    }
+
+    pub(crate) fn verify_update_worker(&self) -> Result<()> {
+        let unit = self.update_unit();
+        let shown = bounded(&["show", "--property=MainPID", &unit])?;
+        ensure!(
+            shown.success && shown.stdout.trim() == format!("MainPID={}", std::process::id()),
+            "could not verify that systemd is running this update as {unit}. Nothing was changed"
+        );
+        Ok(())
+    }
+
     /// Hand the update to a separate user service, outside the daemon's session lifetime.
     pub(crate) fn queue_update(&self, program: &Path) -> Result<String> {
-        let unit = self
-            .unit
-            .replacen("massrelay-client", "massrelay-update", 1);
-        start_detached(&unit, program, &self.dir, &["update"], &[])
-            .context("start a detached MassRelay update with systemd-run")?;
+        let unit = self.update_unit();
+        start_detached(
+            &unit,
+            program,
+            &self.dir,
+            &["update"],
+            &[(crate::update::QUEUED, "1".into())],
+        )
+        .context("start detached MassRelay update with systemd-run")?;
         Ok(format!(
-            "Update queued as {unit}. Exit this shell so sessions can drain.\nUpdate log     journalctl --user -u {unit}"
+            "Update queued as {unit}. Update log     journalctl --user -u {unit}"
         ))
     }
 }
@@ -1179,6 +1209,7 @@ set -eu
 [ "$#" = 3 ]
 [ "$1" = --state-dir ]
 [ "$3" = update ]
+[ "${MASSRELAY_QUEUED_UPDATE:-}" = 1 ]
 [ -z "${MASSRELAY_SHELL_HOST+x}" ]
 [ -z "${SSH_CONNECTION+x}" ]
 echo run >>"$2/runs"
