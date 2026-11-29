@@ -16,15 +16,11 @@ pub(crate) fn check_activity(
     command: &str,
     status: &crate::private::runtime::StatusView,
 ) -> Result<()> {
-    let (connections, exposures) = status.activity.map_or(
-        (status.connections.len(), status.exposures.len()),
-        |activity| {
-            (
-                activity.connections.max(status.connections.len()),
-                activity.exposures,
-            )
-        },
-    );
+    let activity = status
+        .activity
+        .context("the running service did not report maintenance activity")?;
+    let connections = activity.connections.max(status.connections.len());
+    let exposures = activity.exposures;
     ensure!(
         connections == 0 && exposures == 0,
         "{}",
@@ -39,8 +35,7 @@ pub(crate) async fn check_profile(dir: &std::path::Path, command: &str) -> Resul
     if !profile.is_dir() || crate::private::cli::claim_owner(dir).is_ok() {
         return Ok(());
     }
-    let status = profile_status(dir, command).await?;
-    check_activity(command, &status)
+    check_running_activity(dir, command).await
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
@@ -56,17 +51,11 @@ async fn profile_status(
     })
 }
 
-/// Older runtimes cannot keep admission reserved across a native service operation.
+/// Read live activity before preparing a potentially disruptive service operation.
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-pub(crate) async fn check_reservation(dir: &std::path::Path, command: &str) -> Result<()> {
+pub(crate) async fn check_running_activity(dir: &std::path::Path, command: &str) -> Result<()> {
     let status = profile_status(dir, command).await?;
-    check_activity(command, &status)?;
-    ensure!(
-        status.activity.is_some(),
-        "the running version cannot reserve an idle service. Nothing was changed. \
-         Upgrade it first, or rerun 'massrelay {command} --force' to allow disconnection"
-    );
-    Ok(())
+    check_activity(command, &status)
 }
 
 /// Hold admission across a native service operation instead of racing a status snapshot.
@@ -81,7 +70,7 @@ pub(crate) async fn protect_idle(
     let (socket, reply) = runtime::request(&profile, ControlRequest::Update(UpdateRequest::ProtectIdle))
         .await
         .with_context(|| format!(
-            "could not reserve an idle service. Nothing was changed. Update the running service, or rerun 'massrelay {command} --force' if it may disconnect sessions"
+            "could not reserve an idle service. Nothing was changed. Rerun 'massrelay {command} --force' if it may disconnect sessions"
         ))?;
     match reply {
         ControlReply::Update(UpdateReply::Held { identity, .. }) if identity.pid == expected => {
@@ -115,7 +104,7 @@ pub(crate) async fn stop(dir: &std::path::Path, force: bool) -> Result<()> {
         "finish pending maintenance before stopping the service. Run 'massrelay install' to recover an interrupted install or 'massrelay update' to recover an interrupted update"
     );
     if !force && matches!(host.service().state()?, Manager::Running(_)) {
-        check_reservation(dir, "stop").await?;
+        check_running_activity(dir, "stop").await?;
     }
     require(
         &format!(

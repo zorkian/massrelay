@@ -4,10 +4,9 @@
 //! # The switch
 //!
 //! The worker verifies and saves both programs and arms independent recovery before it
-//! disrupts access. A current runtime then retires through an authenticated control
-//! connection. For a legacy runtime that lacks the live handoff, the worker verifies
-//! the registered process's OS identity and retires that process. Failed candidates
-//! can be retired using the same process identity check. No stop is aimed at a service
+//! disrupts access. A responsive runtime then retires through an authenticated control
+//! connection. A forced restart of an unresponsive service and rollback of a failed
+//! replacement use a verified OS process identity. No stop is aimed at a service
 //! name, so a different generation cannot be stopped by a late request.
 //!
 //! # Order of work
@@ -23,7 +22,7 @@
 //!    `update-self-check`, bounded in time including their output.
 //! 5. **Hold.** The runtime closes admission and keeps existing sessions live. Under the
 //!    staging lock everything is checked again (`revalidate`) against the identity that came
-//!    with the hold. For legacy services it verifies the registered process instead.
+//!    with the hold.
 //! 6. **Exchange.** Where a program can be replaced while it runs (Linux, macOS), the
 //!    candidate is renamed over the installed program first, and then the held runtime is told
 //!    to retire. It ends itself, and whatever the service manager or the updater starts next
@@ -726,6 +725,7 @@ impl Staging {
 
     /// Remove what earlier runs left. A Windows helper still exiting keeps its own file.
     fn sweep(&self) {
+        // The 0.7.1 worker can leave a preflight download named "checking".
         for name in ["checking", "candidate", "previous", "placing", "helper"] {
             let _ = fs::remove_file(self.file(name));
         }
@@ -771,7 +771,7 @@ async fn stage(
 ) -> Result<String> {
     let asset = release::asset()?;
     let expected = client.checksum(release, asset).await?;
-    let candidate = staging.file("checking");
+    let candidate = staging.candidate();
     let _ = fs::remove_file(&candidate);
     let mut options = fs::OpenOptions::new();
     options.write(true).create_new(true);
@@ -848,7 +848,6 @@ struct SelfCheck {
 /// The `update-self-check` command: run by a staged candidate before it replaces anything.
 pub async fn self_check(state_dir: &Path) -> Result<i32> {
     let endpoint = cli::check_profile_for_update(state_dir).await?;
-    recovery::arm_legacy_driver(state_dir, &endpoint).await?;
     let report = SelfCheck {
         format: SELF_CHECK_FORMAT.into(),
         version: env!("CARGO_PKG_VERSION").into(),
@@ -1290,18 +1289,6 @@ pub(crate) fn startup_access(state_dir: &Path) -> Option<Access> {
     (journal.phase == Phase::Switching).then_some(journal.witnesses)
 }
 
-/// Older updaters expect the replacement to report health on the local channel.
-pub(crate) fn legacy_upgrade_peers(profile: &Path, endpoint: &str) -> Option<Access> {
-    recovery::legacy_peers(profile, endpoint)
-}
-
-pub(crate) async fn qualify_legacy_upgrade(profile: &Path, peers: &Access) -> bool {
-    let timing = Timing::default();
-    // Leave the 0.5.x driver's startup window time to see an explicit rejection
-    // and retire the replacement through the normal idle handshake.
-    route::wait(profile, peers, timing.verify / 2, timing.retry).await
-}
-
 pub(crate) async fn activity_status(
     state_dir: &Path,
 ) -> Result<crate::private::runtime::StatusView> {
@@ -1500,7 +1487,7 @@ enum Exchange {
 
 /// Have the runtime that serves now leave, with `to` installed in its place.
 ///
-/// Acquire the runtime's identity and hold or pin its legacy process. Revalidate the
+/// Acquire an authenticated hold, or pin the unresponsive process for a forced restart. Revalidate the
 /// installed and staged files, record the switch with `ready`, and then:
 ///
 /// - where a running program can be replaced, `to` is renamed over the installed program
@@ -1508,9 +1495,6 @@ enum Exchange {
 ///   started next is `to`;
 /// - elsewhere, the connection is told to commit, the runtime ends cleanly and is not
 ///   started again by its service manager, and `to` is renamed into place once nothing runs.
-///
-/// Current runtimes retire through their authenticated control connection. Older
-/// runtimes lack that request, so the worker retires a checked OS process incarnation.
 #[allow(clippy::too_many_arguments)]
 fn exchange(
     host: &dyn Host,
@@ -1525,9 +1509,8 @@ fn exchange(
     let service = host.service();
     enum Retire {
         Held(Box<dyn Hold>),
-        Legacy(String),
+        Unresponsive(String),
     }
-    let expected = from.map_or(journal.candidate_version.as_str(), |image| &image.version);
     let force = from.is_none() || journal.force;
     let (identity, mut retire) = if let Some(stamp) = &journal.restart_stamp
         && from.is_some()
@@ -1556,26 +1539,9 @@ fn exchange(
             })
         })();
         match checked {
-            Ok(identity) => (identity, Retire::Legacy(stamp.clone())),
+            Ok(identity) => (identity, Retire::Unresponsive(stamp.clone())),
             Err(error) => return Exchange::Refused(format!("{error:#}")),
         }
-    } else if force && !supports_live_handoff(expected) {
-        let identity = match host.identify() {
-            Ok(identity) if identity.version == expected && !identity.held => identity,
-            Ok(_) => {
-                return Exchange::Refused("the legacy runtime changed or is already held".into());
-            }
-            Err(error) => {
-                return Exchange::Refused(format!("identify the legacy runtime: {error:#}"));
-            }
-        };
-        let stamp = match service.failed_candidate_identity(identity.pid) {
-            Ok(stamp) => stamp,
-            Err(error) => {
-                return Exchange::Refused(format!("pin the legacy service process: {error:#}"));
-            }
-        };
-        (identity, Retire::Legacy(stamp))
     } else {
         match host.hold(force) {
             Ok(Held::Yes(hold)) => (hold.identity().clone(), Retire::Held(hold)),
@@ -1629,10 +1595,10 @@ fn exchange(
     }
     let (confirmed, lease) = match &mut retire {
         Retire::Held(hold) => (hold.commit(), hold.lease()),
-        Retire::Legacy(stamp) => {
+        Retire::Unresponsive(stamp) => {
             if let Err(error) = service.stop_failed_candidate_stamped(installed, stamp) {
                 return Exchange::Begun(Some(format!(
-                    "retire the legacy service process: {error:#}"
+                    "retire the unresponsive service process: {error:#}"
                 )));
             }
             (true, Duration::ZERO)
@@ -2206,12 +2172,6 @@ fn in_worker(state_dir: &Path) -> Result<bool> {
     }
 }
 
-fn supports_live_handoff(version: &str) -> bool {
-    Version::parse(version).is_none_or(|version| {
-        version >= Version::parse("0.7.0").expect("valid first live-handoff release")
-    })
-}
-
 #[derive(Default, Serialize, Deserialize)]
 struct Queued {
     active: Vec<String>,
@@ -2550,10 +2510,8 @@ pub async fn run(state_dir: &Path, force: bool) -> Result<i32> {
         // 3 and 4. Stage and check, with the service untouched.
         staging.sweep();
         let candidate_sha256 = stage(&client, &release, &staging, &installed).await?;
-        // Legacy drivers call self-check from the final staging name. Use a separate
-        // name here so the candidate does not also arm recovery on their behalf.
-        let checking = staging.file("checking");
-        service.trusts(&checking)?;
+        let candidate = staging.candidate();
+        service.trusts(&candidate)?;
         say("Checking the downloaded program.");
         let (dir, checked, endpoint, digest) = (
             state_dir.clone(),
@@ -2561,20 +2519,17 @@ pub async fn run(state_dir: &Path, force: bool) -> Result<i32> {
             identity.endpoint.clone(),
             candidate_sha256.clone(),
         );
-        let checking = blocking(move || {
+        blocking(move || {
             preflight(
-                &checking,
+                &candidate,
                 &digest,
                 &dir,
                 &checked,
                 &endpoint,
                 SELF_CHECK_TIMEOUT,
-            )?;
-            Ok::<_, anyhow::Error>(checking)
+            )
         })
         .await??;
-        replace_file(&checking, &staging.candidate())?;
-        sync_dir(&staging.dir).context("make the verified candidate durable")?;
         let mut journal = Journal {
             format: JOURNAL_FORMAT.into(),
             phase: Phase::Armed,

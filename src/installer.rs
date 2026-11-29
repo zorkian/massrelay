@@ -314,7 +314,7 @@ async fn confirmed(
         daemon.carried_by(runtime)?;
     }
     if !confirmation.force && carrier.is_some() && !daemon.keeps() {
-        crate::access_confirmation::check_reservation(dir, "install").await?;
+        crate::access_confirmation::check_running_activity(dir, "install").await?;
         if session.is_some() {
             bail!("{}", crate::access_confirmation::busy("install", 1, 0));
         }
@@ -850,7 +850,7 @@ pub async fn uninstall(dir: &Path, confirmation: Confirmation) -> Result<()> {
                 "this profile is in use by a runtime that is not the installed service. Nothing was changed"
             );
             if !force {
-                crate::access_confirmation::check_reservation(&dir, "uninstall").await?;
+                crate::access_confirmation::check_running_activity(&dir, "uninstall").await?;
             }
         }
         let program = std::env::current_exe()?.canonicalize()?;

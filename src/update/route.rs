@@ -3,7 +3,7 @@
 use std::path::Path;
 use std::time::Duration;
 
-use anyhow::{Result, bail};
+use anyhow::{Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use tokio::time::timeout;
 
@@ -67,7 +67,13 @@ pub(super) fn peers(status: &StatusView) -> Access {
 
 pub(super) async fn status(profile: &Path) -> Result<StatusView> {
     match runtime::command(profile, ControlRequest::Status).await? {
-        ControlReply::Status(status) => Ok(status),
+        ControlReply::Status(status) => {
+            ensure!(
+                status.running && status.activity.is_some(),
+                "the running service did not report maintenance activity (requires MassRelay 0.7.1 or newer)"
+            );
+            Ok(status)
+        }
         _ => bail!("the runtime did not return its status"),
     }
 }
@@ -97,21 +103,7 @@ pub(super) async fn wait(
 
 async fn wait_for(profile: &Path, peers: &[String], limit: Duration, interval: Duration) -> bool {
     let observed = async {
-        if runtime::witness(profile, peers.to_vec()).await.is_ok() {
-            return;
-        }
-        // A rolled-back 0.5.x service cannot accept the witness request. Its
-        // authenticated status still records established shell and SSH sessions.
-        loop {
-            if let Ok(status) = status(profile).await
-                && status.connections.iter().any(|entry| {
-                    entry.direction == Direction::Inbound
-                        && entry.service == Service::Shell
-                        && peers.contains(&entry.key)
-                })
-            {
-                return;
-            }
+        while runtime::witness(profile, peers.to_vec()).await.is_err() {
             tokio::time::sleep(interval).await;
         }
     };

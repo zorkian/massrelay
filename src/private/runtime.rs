@@ -636,8 +636,6 @@ struct Shared<M: Mailbox> {
     addresses: Addresses,
     last_sync: Mutex<Option<String>>,
     hold_lease: Duration,
-    /// Qualification reported to an older updater during the first switch.
-    legacy_upgrade: Option<watch::Receiver<Option<bool>>>,
     /// Signalled when an update retired this runtime.
     retired: Arc<tokio::sync::Notify>,
     /// Signalled when this device's peers may have changed.
@@ -708,9 +706,7 @@ impl<M: Mailbox + Send + Sync + 'static> Runtime<M> {
         audit::observe(&node, true);
         let (stop, stopping) = watch::channel(false);
         let retired = Arc::new(tokio::sync::Notify::new());
-        let peers = crate::update::legacy_upgrade_peers(&config.dir, &hex(&node.endpoint_key()));
-        let startup = peers.clone().or_else(|| {
-            let dir = config.dir.parent()?;
+        let startup = config.dir.parent().and_then(|dir| {
             crate::update::startup_access(dir)
                 .or_else(|| crate::installer::intent::startup_access(dir))
         });
@@ -722,20 +718,12 @@ impl<M: Mailbox + Send + Sync + 'static> Runtime<M> {
             };
             node.watch_startup_arrivals(peers.iter().filter_map(|key| parse_key(key)));
         }
-        let (trial, legacy_upgrade) = match peers {
-            Some(peers) => {
-                let (send, receive) = watch::channel(None);
-                (Some((peers, send)), Some(receive))
-            }
-            None => (None, None),
-        };
         let shared = Arc::new(Shared {
             node,
             endpoint,
             addresses: config.addresses,
             last_sync: Mutex::new(None),
             hold_lease: config.hold_lease,
-            legacy_upgrade,
             retired: retired.clone(),
             peers_changed: Arc::default(),
         });
@@ -778,21 +766,6 @@ impl<M: Mailbox + Send + Sync + 'static> Runtime<M> {
             }
         };
         tasks.push(("control", tokio::spawn(control)));
-        if let Some((peers, result)) = trial {
-            let (profile, stop) = (config.dir.clone(), stopped(stopping.clone()));
-            tasks.push((
-                "update verification",
-                tokio::spawn(async move {
-                    tokio::select! {
-                        _ = stop => {}
-                        passed = crate::update::qualify_legacy_upgrade(&profile, &peers) => {
-                            let _ = result.send(Some(passed));
-                        }
-                    }
-                }),
-            ));
-        }
-
         if let Some(every) = config.sync_every {
             let (shared, stopping) = (shared.clone(), stopping.clone());
             let sync = async move {
@@ -1145,23 +1118,8 @@ async fn serve_control<M: Mailbox + Send + Sync + 'static>(
         }
         ControlRequest::Update(UpdateRequest::Identify) => {
             audit("allowed", None);
-            let reply = match shared.legacy_upgrade.as_ref().map(|value| *value.borrow()) {
-                Some(None) => ControlReply::Error(
-                    "verifying that a peer can reconnect after the update".into(),
-                ),
-                legacy => {
-                    let reply = identity(&shared).map_or(UpdateReply::Retired, |mut id| {
-                        if legacy == Some(Some(false)) {
-                            // 0.5.x treats a version mismatch as a rejected replacement
-                            // that can still accept an idle retirement. Its Hold reports
-                            // the true identity and remains available for safe rollback.
-                            id.version = "replacement could not verify peer access".into();
-                        }
-                        UpdateReply::Identity(id)
-                    });
-                    ControlReply::Update(reply)
-                }
-            };
+            let reply = identity(&shared).map_or(UpdateReply::Retired, UpdateReply::Identity);
+            let reply = ControlReply::Update(reply);
             wire::send(&mut socket, reply).await
         }
         ControlRequest::SshTunnel { client, server } => {

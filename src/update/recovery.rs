@@ -5,7 +5,6 @@ use super::*;
 
 #[cfg(unix)]
 const READY: &str = "ready.json";
-const CANDIDATE: &str = "candidate-process.json";
 const INTENT: &str = "recovery-intent.json";
 const DIRECTORY: &str = ".massrelay-recovery";
 const MODE: &str = "recover";
@@ -30,54 +29,6 @@ enum Armed {
         state_dir: PathBuf,
         record_sha256: String,
     },
-}
-
-#[derive(Serialize, Deserialize)]
-struct Candidate {
-    intent: Intent,
-    stamp: String,
-}
-
-/// Older drivers can restore the executable before the helper acquires the staging
-/// lock. Record the running generation while the replacement image is still on disk.
-fn observe_candidate(host: &dyn Host, dir: &Path, intent: &Intent) -> Result<()> {
-    let Some(journal) = Journal::load(&intent.state_dir)? else {
-        return Ok(());
-    };
-    if journal.phase != Phase::Switching || !intent.matches(&journal) {
-        return Ok(());
-    }
-    let Some(pid) = host
-        .service()
-        .candidate_pid()?
-        .filter(|pid| *pid != intent.previous_pid)
-    else {
-        return Ok(());
-    };
-    let stamp = host.service().failed_candidate_identity(pid)?;
-    if recorded_candidate(dir, intent).as_deref() == Some(stamp.as_str()) {
-        return Ok(());
-    }
-    if has_digest(&intent.installed, &intent.candidate_sha256)
-        && host.service().launches(&intent.installed)?
-        && host.service().failed_candidate_identity(pid)? == stamp
-    {
-        save_record(
-            dir,
-            host.service(),
-            CANDIDATE,
-            &Candidate {
-                intent: intent.clone(),
-                stamp,
-            },
-        )?;
-    }
-    Ok(())
-}
-
-fn recorded_candidate(dir: &Path, intent: &Intent) -> Option<String> {
-    let candidate = crate::storage::load::<Candidate>(dir, CANDIDATE).ok()?;
-    (candidate.intent == *intent).then_some(candidate.stamp)
 }
 
 impl Intent {
@@ -153,13 +104,6 @@ fn directory(state_dir: &Path, service: &dyn Service, prepare: bool) -> Result<P
     Ok(service
         .recovery_directory(prepare)?
         .unwrap_or_else(|| state_dir.join(DIRECTORY)))
-}
-
-fn staging_for(installed: &Path) -> Result<PathBuf> {
-    Ok(installed
-        .parent()
-        .context("the installed program has no directory")?
-        .join(STAGING))
 }
 
 fn helper_name() -> &'static str {
@@ -320,84 +264,6 @@ pub(super) fn arm_from(
     )
 }
 
-/// The previous updater runs the downloaded executable's self-check before it
-/// arms its journal. Register recovery there so the old updater can hand off
-/// without having to know the new worker protocol.
-pub(super) async fn arm_legacy_driver(state_dir: &Path, endpoint: &str) -> Result<()> {
-    let source = std::env::current_exe()?.canonicalize()?;
-    let Some(dir) = source
-        .parent()
-        .filter(|dir| dir.file_name() == Some(STAGING.as_ref()))
-    else {
-        return Ok(());
-    };
-    if source.file_name()
-        != Some(
-            if cfg!(windows) {
-                "candidate.exe"
-            } else {
-                "candidate"
-            }
-            .as_ref(),
-        )
-    {
-        return Ok(());
-    }
-
-    let state_dir = state_dir.canonicalize()?;
-    let identity = identify(&state_dir.join(cli::DIR_NAME)).await?;
-    let previous = Version::parse(&identity.version).context("read the installed version")?;
-    if previous >= Version::parse("0.6.0").expect("valid first recovery-worker version") {
-        return Ok(());
-    }
-    let installed = PathBuf::from(
-        identity
-            .executable
-            .context("the running service has no executable path")?,
-    );
-    let host = live(&state_dir)?;
-    ensure!(
-        identity.endpoint == endpoint
-            && host.service().state()? == Manager::Running(identity.pid)
-            && host.service().launches(&installed)?
-            && staging_for(&installed)?.canonicalize()? == dir,
-        "could not tie the staged update to its running service"
-    );
-    host.service().rollback_controllable()?;
-    Staging::check(dir)?;
-    host.service().trusts(dir)?;
-    let lock_path = dir.join("lock");
-    regular(&lock_path)?;
-    host.service().trusts(&lock_path)?;
-    let lock = fs::OpenOptions::new().write(true).open(&lock_path)?;
-    match fs2::FileExt::try_lock_exclusive(&lock) {
-        Ok(()) => bail!("the installed updater is not holding the staging lock"),
-        Err(error) if contended(&error) => {}
-        Err(error) => return Err(error).context("check who holds the staging lock"),
-    };
-    let peers = access_peers(&state_dir).await?;
-    let endpoint = endpoint.to_owned();
-    blocking(move || {
-        save_helper(
-            host.service(),
-            &state_dir,
-            &Armed::Update(Intent {
-                state_dir: state_dir.clone(),
-                previous_sha256: sha256_file(&installed)?,
-                installed,
-                previous_pid: identity.pid,
-                previous_version: identity.version,
-                candidate_version: env!("CARGO_PKG_VERSION").into(),
-                candidate_sha256: sha256_file(&source)?,
-                endpoint,
-                peers,
-            }),
-            &source,
-        )
-    })
-    .await?
-}
-
 fn contended(error: &io::Error) -> bool {
     error.kind() == io::ErrorKind::WouldBlock
         || error.raw_os_error() == fs2::lock_contended_error().raw_os_error()
@@ -409,11 +275,6 @@ fn clear_intent(dir: &Path) -> Result<()> {
         && error.kind() != io::ErrorKind::NotFound
     {
         return Err(error).context("remove the finished readiness acknowledgement");
-    }
-    if let Err(error) = fs::remove_file(dir.join(CANDIDATE))
-        && error.kind() != io::ErrorKind::NotFound
-    {
-        return Err(error).context("remove the finished process record");
     }
     match fs::remove_file(dir.join(INTENT)) {
         Ok(()) => sync_dir(dir).context("record that recovery finished"),
@@ -502,8 +363,6 @@ pub(super) async fn run(state_dir: &Path) -> Result<i32> {
             if interrupt.interrupted() {
                 return Ok(None);
             }
-            // This observation must not depend on acquiring the old updater's lock.
-            let _ = observe_candidate(host.as_ref(), &dir, &intent);
             if host.service().update_in_progress()? {
                 std::thread::sleep(timing.poll);
                 continue;
@@ -527,7 +386,7 @@ pub(super) async fn run(state_dir: &Path) -> Result<i32> {
         {
             return Ok(None);
         }
-        let Some(mut journal) = Journal::load(&state_dir)? else {
+        let Some(journal) = Journal::load(&state_dir)? else {
             clear_intent(&dir)?;
             host.service().disarm_recovery()?;
             return Ok(None);
@@ -536,12 +395,6 @@ pub(super) async fn run(state_dir: &Path) -> Result<i32> {
             intent.matches(&journal),
             "the pending update is for another recovery worker"
         );
-        if journal.phase == Phase::Switching && journal.retired_pid.is_none() {
-            journal.retired_pid = Some(intent.previous_pid);
-            journal.witnesses.clone_from(&intent.peers);
-            journal.failed_candidate = recorded_candidate(&dir, &intent);
-            journal.record(&state_dir, Phase::Switching)?;
-        }
         let result = recover_locked(host.as_ref(), &state_dir, staging, journal, timing)?;
         // recover_locked consumed the staging lock. Retake it before
         // disarming so this worker cannot erase a newer updater's intent.
@@ -561,37 +414,4 @@ pub(super) async fn run(state_dir: &Path) -> Result<i32> {
         say(result);
     }
     Ok(0)
-}
-
-/// An old updater only understands local Identify. Its replacement reports
-/// health through that channel once the already-authorized peers can return.
-/// The saved recovery intent binds this to the staged release and profile.
-pub(super) fn legacy_peers(profile: &Path, endpoint: &str) -> Option<Access> {
-    let state_dir = profile.parent()?.canonicalize().ok()?;
-    let journal = Journal::load(&state_dir).ok()??;
-    if journal.phase != Phase::Switching
-        || journal.retired_pid.is_some()
-        || journal.endpoint != endpoint
-        || journal.candidate_version != env!("CARGO_PKG_VERSION")
-        || std::env::current_exe().ok()?.canonicalize().ok()?
-            != journal.installed.canonicalize().ok()?
-    {
-        return None;
-    }
-    #[cfg(windows)]
-    let staged = {
-        let service = crate::background_service::managed(&state_dir).ok()?;
-        let dir = directory(&state_dir, &service, false).ok()?;
-        service.trusts(&dir).ok()?;
-        dir
-    };
-    #[cfg(unix)]
-    let staged = state_dir.join(DIRECTORY);
-    Staging::check(&staged).ok()?;
-    regular(&staged.join(INTENT)).ok()?;
-    let Armed::Update(intent) = crate::storage::load(&staged, INTENT).ok()? else {
-        return None;
-    };
-    (intent.state_dir == state_dir && intent.matches(&journal) && !intent.peers.is_empty())
-        .then_some(intent.peers)
 }

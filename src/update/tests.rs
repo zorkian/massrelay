@@ -549,28 +549,28 @@ fn update(
 
 #[test]
 fn plain_update_switches_an_idle_service_and_refuses_activity_at_commit() {
-    for previous in ["0.6.0", "0.7.0"] {
-        let prepared = prepare(previous, "0.7.1", previous, "0.7.1", "device").without_force();
-        let host = fake(&prepared);
-        host.state
-            .lock()
-            .unwrap()
-            .running
-            .as_mut()
-            .unwrap()
-            .sessions = 1;
-        let installed = prepared.installed.clone();
-        let (outcome, root) = update(&host, prepared, &Patient);
-        assert!(matches!(outcome, Outcome::Unchanged(message) if message.contains("--force")));
-        assert_eq!(fs::read_to_string(installed).unwrap(), previous);
-        assert!(host.state.lock().unwrap().retired.is_empty());
-        assert_eq!(kept(root.path()), (false, false));
+    let previous = "0.7.1";
+    let next = "0.7.2";
+    let prepared = prepare(previous, next, previous, next, "device").without_force();
+    let host = fake(&prepared);
+    host.state
+        .lock()
+        .unwrap()
+        .running
+        .as_mut()
+        .unwrap()
+        .sessions = 1;
+    let installed = prepared.installed.clone();
+    let (outcome, root) = update(&host, prepared, &Patient);
+    assert!(matches!(outcome, Outcome::Unchanged(message) if message.contains("--force")));
+    assert_eq!(fs::read_to_string(installed).unwrap(), previous);
+    assert!(host.state.lock().unwrap().retired.is_empty());
+    assert_eq!(kept(root.path()), (false, false));
 
-        let prepared = prepare(previous, "0.7.1", previous, "0.7.1", "device").without_force();
-        let host = fake(&prepared);
-        assert_eq!(update(&host, prepared, &Patient).0, Outcome::Updated);
-        assert_eq!(host.state.lock().unwrap().retired.len(), 1);
-    }
+    let prepared = prepare(previous, next, previous, next, "device").without_force();
+    let host = fake(&prepared);
+    assert_eq!(update(&host, prepared, &Patient).0, Outcome::Updated);
+    assert_eq!(host.state.lock().unwrap().retired.len(), 1);
 }
 
 /// Whether the journal or either recovery image remains.
@@ -1875,7 +1875,7 @@ mod unix {
         let digest = stage(&client, &release, &staging, &installed)
             .await
             .unwrap();
-        let candidate = staging.file("checking");
+        let candidate = staging.candidate();
         assert!(fs::read(&candidate).unwrap() == program);
         assert_eq!(digest, sha256_file(&candidate).unwrap());
         // Same directory tree as the program, so the swap is a rename on one filesystem.
@@ -2105,8 +2105,8 @@ mod systemd {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "needs a disposable legacy systemd service with an active paired shell"]
-    async fn a_disposable_legacy_service_switches_with_an_active_peer() {
+    #[ignore = "needs a disposable systemd service with an active paired shell"]
+    async fn a_disposable_service_updates_with_an_active_peer() {
         let (Some(state_dir), Some(program), Some(candidate)) = (
             std::env::var_os("MASSRELAY_ACCEPTANCE_STATE_DIR"),
             std::env::var_os("MASSRELAY_ACCEPTANCE_PROGRAM"),
@@ -2123,17 +2123,52 @@ mod systemd {
         let host = live(&state_dir).unwrap();
         assert_ne!(host.service().label(), "massrelay-client.service");
         let prior = identify(&profile).await.unwrap();
-        assert!(!supports_live_handoff(&prior.version));
+        assert!(
+            Version::parse(&prior.version)
+                .is_some_and(|version| version >= Version::parse("0.7.1").unwrap()),
+            "use a supported published runtime for this fixture"
+        );
         assert_eq!(prior.executable.as_deref(), program.to_str());
         let peers = access_peers(&state_dir).await.unwrap();
         assert!(!peers.active.is_empty(), "a paired shell must stay open");
         let version = program_version(&candidate).unwrap();
+        let bytes = fs::read(&candidate).unwrap();
         let (staging, mut journal) = stage_update(
             host.as_ref(),
             &state_dir,
             &program,
             &prior,
-            &fs::read(&candidate).unwrap(),
+            &bytes,
+            &version,
+        );
+        journal.force = false;
+        journal.witnesses = peers.clone();
+        journal.record(&state_dir, Phase::Armed).unwrap();
+        let applying = host.clone();
+        let dir = state_dir.clone();
+        let refused = blocking(move || {
+            transact(
+                applying.as_ref(),
+                &dir,
+                staging,
+                journal,
+                Timing::default(),
+                &Patient,
+            )
+        })
+        .await
+        .unwrap();
+        assert!(matches!(refused, Outcome::Unchanged(message) if message.contains("--force")));
+        assert_eq!(identify(&profile).await.unwrap().pid, prior.pid);
+        assert_eq!(access_peers(&state_dir).await.unwrap().active, peers.active);
+        assert!(Journal::load(&state_dir).unwrap().is_none());
+
+        let (staging, mut journal) = stage_update(
+            host.as_ref(),
+            &state_dir,
+            &program,
+            &prior,
+            &bytes,
             &version,
         );
         journal.witnesses = peers;

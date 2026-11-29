@@ -437,7 +437,7 @@ public static class MassRelayFixtureJob {
             }
             if (Test-Path -LiteralPath $recoveryDir) {
                 # Delete only the files created for this fixture's unique service.
-                foreach ($leaf in 'handoff-relay.exe', 'recovery-helper.exe', 'recovery-worker.ack', 'recovery-intent.json', 'candidate-process.json') {
+                foreach ($leaf in 'handoff-relay.exe', 'recovery-helper.exe', 'recovery-worker.ack', 'recovery-intent.json') {
                     $path = Join-Path $recoveryDir $leaf
                     if (Test-Path -LiteralPath $path) {
                         Remove-Item -LiteralPath $path -Force

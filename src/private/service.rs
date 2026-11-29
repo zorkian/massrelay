@@ -354,8 +354,7 @@ fn shell_privilege_survives_framing_and_legacy_means_regular() {
 
 #[cfg(test)]
 #[test]
-fn releases_before_callbacks_read_the_request_as_malformed() {
-    // v0.5.10 decodes exactly these kinds, so it closes on a callback without a reply.
+fn callback_is_distinct_from_other_requests() {
     assert_eq!(PrivateRequest::decode(&CALLBACK_REQUEST), None);
     assert!(!ssh::is_info(&CALLBACK_REQUEST) && !ssh::is_tunnel(&CALLBACK_REQUEST));
     assert_ne!(CALLBACK_REQUEST, PING_REQUEST);

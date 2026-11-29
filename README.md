@@ -142,39 +142,15 @@ The relay also hosts an encrypted mailbox for membership and invites. It can see
 
 ## Update MassRelay
 
+In-place updates require MassRelay 0.7.1 or newer. Include the existing `--state-dir` if the service uses a custom profile.
+
 Run `massrelay update` over MassRelay, SSH, or from a local terminal. It queues an independent worker and prints the log location. Your sessions stay live while the worker verifies the download, saves the previous executable and arms recovery. Plain `update` refuses when sessions or temporary exposures are active. The worker checks again just before switching and logs a refusal if activity began after queueing. Run `massrelay update --force` to authorize disconnecting those sessions at the switch. Reconnect from a paired device afterward.
 
-The worker checks fresh sessions from the peers connected before the switch. If there were no active sessions, any paired peer with a shell grant can provide the check. A peer on `0.6.0` can verify access automatically by briefly opening a shell using its existing grant. From an older peer, reconnect and run a command in a fresh shell. If the check fails, the worker restores the saved release. The recovery journal and log describe the result. The updater needs access to the public GitHub release and permission to restore the registered service.
+The worker checks fresh sessions from the peers connected before the switch. If there were no active sessions, any paired peer with a shell grant can provide the check. A paired peer can verify access automatically by briefly opening a shell using its existing grant. You can also reconnect and run a command in a fresh shell. If the check fails, the worker restores the saved release. The recovery journal and log describe the result. The updater needs access to the public GitHub release and permission to restore the registered service.
 
 After a reboot, Linux and macOS resume pending service recovery when the user's service manager starts. On Windows, the recovery task can run before sign-in under the same account as the service.
 
 For an enrolled device without a service, run `massrelay install` to register it. If its service is stopped, run `massrelay start` before `massrelay update` so the updater can identify the running version and its peer routes. If the command reports a pending update, use the log it prints to follow recovery.
-
-### Upgrade from v0.5.10, v0.6.0, or v0.7.0
-
-The updater built into v0.5.10 and v0.6.0 waits for idle. The updater built into v0.7.0 can disconnect live sessions even without the force flag. Download the v0.7.1 binary separately if you want the active-session consent check on your first upgrade. If an older update is still waiting, cancel that updater before starting the migration. Use Ctrl-C if it is running in your terminal. For a queued update, use the service manager to stop the separate update worker named in the update output, leaving the client service running.
-
-To upgrade while connections are active, download v0.7.1 into a separate directory and run that copy's `update --force` command against the existing profile. Use the same account and state directory as the running service. The worker will verify the replacement and update the executable at the service's existing path.
-
-On Linux and macOS, use the v0.7.1 installer to download and check the binary. [install.sh](https://raw.githubusercontent.com/zorkian/massrelay/v0.7.1/install.sh)
-
-```sh
-new="$HOME/.local/lib/massrelay/0.7.1"
-MASSRELAY_VERSION=v0.7.1 MASSRELAY_INSTALL_DIR="$new" sh ./install.sh
-"$new/massrelay" update --force
-```
-
-On Windows, use the v0.7.1 installer from an elevated PowerShell under the enrolling account. [install.ps1](https://raw.githubusercontent.com/zorkian/massrelay/v0.7.1/install.ps1)
-
-```powershell
-$new = Join-Path $HOME 'bin\massrelay-0.7.1'
-.\install.ps1 -Version v0.7.1 -InstallDir $new
-& (Join-Path $new 'massrelay.exe') update --force
-```
-
-Add the existing `--state-dir` if your service uses a custom profile. Check the update log and reconnect after the switch. The original command on your `PATH` can be used again once the log reports success. If you want to move the service to the new directory instead, run the new binary's `install` command and keep the previous executable available for recovery.
-
-If you're upgrading from relay-managed membership in v0.4.0 or earlier, create a new network using the setup above.
 
 ## Build from source
 

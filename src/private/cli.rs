@@ -1302,7 +1302,7 @@ async fn access_change(
         check_only: true,
     };
     match runtime::request(dir, check).await.context(
-        "could not check active sessions on the running service. Update it first, or rerun with --force to accept the disconnection risk"
+        "could not check active sessions on the running service. Rerun with --force to accept the disconnection risk"
     )?.1 {
         ControlReply::Done => {}
         ControlReply::Error(error) => bail!("{error}"),
