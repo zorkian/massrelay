@@ -42,8 +42,8 @@ use windows_sys::Win32::{
         SystemInformation::GetSystemTimeAsFileTime,
         Threading::{
             GetCurrentProcessId, GetProcessTimes, OpenProcess, PROCESS_NAME_WIN32,
-            PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
-            QueryFullProcessImageNameW, WaitForSingleObject,
+            PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, QueryFullProcessImageNameW,
+            WaitForSingleObject,
         },
     },
     UI::Shell::{FOLDERID_ProgramData, SHGetKnownFolderPath},
@@ -235,7 +235,7 @@ impl Managed {
             .context("the recovery worker may not start the service")?;
         let pid = process_status(&service)?.dwProcessId;
         if pid != 0 {
-            Process::open(pid, PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION)
+            super::candidate::Pinned::open(pid)
                 .context("the recovery worker may not end a failed service")?;
         }
         let program = registered_program(&config(&service)?.command)?;

@@ -14,10 +14,16 @@
 //! so they are not ended with it.
 
 use windows_sys::Win32::{
-    Foundation::{ERROR_INVALID_PARAMETER, FILETIME, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT},
+    Foundation::{ERROR_INVALID_PARAMETER, FILETIME, HANDLE, LUID, WAIT_OBJECT_0, WAIT_TIMEOUT},
+    Security::{
+        AdjustTokenPrivileges, ImpersonateSelf, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW,
+        SE_DEBUG_NAME, SE_PRIVILEGE_ENABLED, SecurityImpersonation, TOKEN_ADJUST_PRIVILEGES,
+        TOKEN_PRIVILEGES,
+    },
     System::Threading::{
-        GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
-        PROCESS_TERMINATE, TerminateProcess, WaitForSingleObject,
+        GetCurrentThread, GetProcessTimes, OpenProcess, OpenThreadToken,
+        PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+        TerminateProcess, WaitForSingleObject,
     },
 };
 
@@ -27,36 +33,100 @@ use super::*;
 const ENDED: u32 = 1;
 
 /// One process, held open, with its creation time.
-struct Pinned {
-    handle: HANDLE,
+pub(super) struct Pinned {
+    process: std::os::windows::io::OwnedHandle,
     created: u64,
 }
 
-impl Drop for Pinned {
-    fn drop(&mut self) {
-        // SAFETY: the handle is open and not used again.
-        unsafe { CloseHandle(self.handle) };
+fn open_process(pid: u32) -> Result<Option<std::os::windows::io::OwnedHandle>> {
+    // SAFETY: plain arguments; a null handle reports failure.
+    let handle = unsafe {
+        OpenProcess(
+            PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+            0,
+            pid,
+        )
+    };
+    if handle.is_null() {
+        return match last_error() {
+            ERROR_INVALID_PARAMETER => Ok(None),
+            code => Err(os_error(code).context("open the failed update's process")),
+        };
     }
+    // SAFETY: OpenProcess returned a new, owned handle.
+    Ok(Some(unsafe {
+        std::os::windows::io::OwnedHandle::from_raw_handle(handle)
+    }))
+}
+
+/// The SCM can run this account's service with a process DACL that refuses a task's
+/// token. Use the elevated caller's existing debug right for this one handle request.
+/// The helper thread impersonates itself so it leaves every other thread's token alone.
+fn open_with_debug_right(pid: u32) -> Result<Option<std::os::windows::io::OwnedHandle>> {
+    ensure!(
+        is_administrator()?,
+        "opening the service process requires elevation"
+    );
+    thread::Builder::new()
+        .spawn(move || {
+            // SAFETY: this fresh thread has no previous impersonation, and ends immediately
+            // after opening the handle. Windows releases its thread token on exit.
+            if unsafe { ImpersonateSelf(SecurityImpersonation) } == 0 {
+                return Err(io::Error::last_os_error()).context("prepare the recovery thread");
+            }
+            let mut token = null_mut();
+            // SAFETY: current thread pseudo-handle and writable token output.
+            if unsafe {
+                OpenThreadToken(GetCurrentThread(), TOKEN_ADJUST_PRIVILEGES, 1, &mut token)
+            } == 0
+            {
+                return Err(io::Error::last_os_error()).context("open the recovery thread token");
+            }
+            // SAFETY: OpenThreadToken returned a new, owned handle.
+            let token = unsafe { std::os::windows::io::OwnedHandle::from_raw_handle(token) };
+            let mut luid = LUID::default();
+            // SAFETY: the system privilege name is NUL-terminated and luid is writable.
+            if unsafe { LookupPrivilegeValueW(null(), SE_DEBUG_NAME, &mut luid) } == 0 {
+                return Err(io::Error::last_os_error()).context("look up the recovery privilege");
+            }
+            let rights = TOKEN_PRIVILEGES {
+                PrivilegeCount: 1,
+                Privileges: [LUID_AND_ATTRIBUTES {
+                    Luid: luid,
+                    Attributes: SE_PRIVILEGE_ENABLED,
+                }],
+            };
+            // SAFETY: a token with adjust access and one initialized privilege entry.
+            let adjusted = unsafe {
+                AdjustTokenPrivileges(token.as_raw_handle(), 0, &rights, 0, null_mut(), null_mut())
+            };
+            let code = last_error();
+            if adjusted == 0 || code != NO_ERROR {
+                return Err(os_error(code)).context("enable the existing Windows debug privilege");
+            }
+            open_process(pid)
+        })?
+        .join()
+        .map_err(|_| anyhow!("the recovery thread ended unexpectedly"))?
 }
 
 impl Pinned {
     /// `None` if no process has the ID `pid`.
-    fn open(pid: u32) -> Result<Option<Self>> {
-        // SAFETY: plain arguments; a null handle reports failure.
-        let handle = unsafe {
-            OpenProcess(
-                PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
-                0,
-                pid,
-            )
+    pub(super) fn open(pid: u32) -> Result<Option<Self>> {
+        let opened = match open_process(pid) {
+            Err(error)
+                if error.downcast_ref::<io::Error>().is_some_and(|error| {
+                    error.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32)
+                }) =>
+            {
+                open_with_debug_right(pid)?
+            }
+            other => other?,
         };
-        if handle.is_null() {
-            return match last_error() {
-                ERROR_INVALID_PARAMETER => Ok(None),
-                code => Err(denied(code, "open the failed update's process")),
-            };
-        }
-        let mut pinned = Self { handle, created: 0 };
+        let Some(process) = opened else {
+            return Ok(None);
+        };
+        let handle = process.as_raw_handle();
         let mut times = [FILETIME::default(); 4];
         let [created, exited, kernel, user] = &mut times;
         // SAFETY: the handle is open with query access and the times are writable.
@@ -65,15 +135,19 @@ impl Pinned {
             "read when process {pid} started: {}",
             io::Error::last_os_error()
         );
-        pinned.created = u64::from(created.dwHighDateTime) << 32 | u64::from(created.dwLowDateTime);
-        Ok(Some(pinned))
+        let created = u64::from(created.dwHighDateTime) << 32 | u64::from(created.dwLowDateTime);
+        Ok(Some(Self { process, created }))
+    }
+
+    fn handle(&self) -> HANDLE {
+        self.process.as_raw_handle()
     }
 
     /// Wait up to `limit` for the process to end. Whether it has.
     fn ended(&self, limit: Duration) -> Result<bool> {
         let wait = u32::try_from(limit.as_millis()).unwrap_or(u32::MAX - 1);
         // SAFETY: the handle is open with synchronize access.
-        match unsafe { WaitForSingleObject(self.handle, wait) } {
+        match unsafe { WaitForSingleObject(self.handle(), wait) } {
             WAIT_OBJECT_0 => Ok(true),
             WAIT_TIMEOUT => Ok(false),
             _ => bail!(
@@ -176,7 +250,7 @@ impl Managed {
             status.dwProcessId
         );
         // SAFETY: the handle is open with terminate access.
-        if unsafe { TerminateProcess(pinned.handle, ENDED) } == 0
+        if unsafe { TerminateProcess(pinned.handle(), ENDED) } == 0
             && !pinned.ended(Duration::ZERO)?
         {
             return Err(denied(last_error(), "end the failed update's process"));
@@ -220,7 +294,7 @@ mod tests {
         let again = Pinned::open(child.id())?.context("pin the child")?;
         assert_eq!(again.created, pinned.created);
         // SAFETY: the handle is open with terminate access.
-        assert_ne!(unsafe { TerminateProcess(pinned.handle, ENDED) }, 0);
+        assert_ne!(unsafe { TerminateProcess(pinned.handle(), ENDED) }, 0);
         assert!(pinned.ended(Duration::from_secs(10))?);
         assert_eq!(child.wait()?.code(), Some(ENDED as i32));
         Ok(())
