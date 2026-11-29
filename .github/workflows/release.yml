@@ -55,15 +55,15 @@ jobs:
           # Each release tag can restore the corresponding default-branch cache.
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo +stable build --locked --release
+      - name: Compile native test executables
+        if: runner.os == 'Windows' || runner.os == 'macOS'
+        run: cargo +stable test --locked --release --no-run
       - name: Test macOS SSH through MassRelay
         if: runner.os == 'macOS'
         timeout-minutes: 5
         run: |
           /usr/bin/ssh -V
           cargo +stable test --locked --release private_ssh -- --ignored --test-threads=1
-      - name: Compile Windows test executables
-        if: runner.os == 'Windows'
-        run: cargo +stable test --locked --release --no-run
       - name: Test Windows pseudoconsole cutoff and teardown
         if: runner.os == 'Windows'
         timeout-minutes: 3
