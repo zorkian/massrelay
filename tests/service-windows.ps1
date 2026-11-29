@@ -128,8 +128,8 @@ function Wait-Install {
     param([string]$Log, [string]$Description)
     $deadline = (Get-Date).AddSeconds(120)
     do {
-        $said = [string](Get-Content -LiteralPath $Log -Raw -ErrorAction SilentlyContinue)
-        Assert (-not $said.Contains($secret)) 'The install log contains the password.'
+        $said = Get-Content -LiteralPath $Log -Raw -ErrorAction SilentlyContinue
+        Assert ($null -eq $said -or -not $said.Contains($secret)) 'The install log contains the password.'
         if ($said -match 'MassRelay installation finished\.') {
             return
         }
