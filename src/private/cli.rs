@@ -542,14 +542,10 @@ pub fn claim_owner(state_dir: &Path) -> Result<Owner> {
     Owner::acquire(&state_dir.join(DIR_NAME)).map_err(|error| anyhow!("{error:?}"))
 }
 
-/// The candidate's side of an update's preflight: read this profile the way `status` does,
-/// writing nothing, and check the pinned relay from a throwaway identity on a temporary
-/// endpoint. Returns the device's endpoint ID. Never listens with the device's identity.
+/// Check the on-disk profile and its endpoint without requiring network availability.
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-pub async fn check_profile_for_update(state_dir: &Path) -> Result<String> {
-    let dir = state_dir.join(DIR_NAME);
-    let profile = load(&dir)?;
-    let path = dir.clone();
+async fn check_local_profile(dir: &Path, profile: &Profile) -> Result<String> {
+    let path = dir.to_owned();
     let view = blocking(move || {
         let device = Device::open(&path, Offline, Clock::System).map_err(membership)?;
         let state = device.state().map_err(membership)?;
@@ -565,6 +561,21 @@ pub async fn check_profile_for_update(state_dir: &Path) -> Result<String> {
         view.endpoint == endpoint,
         "the profile's key and its membership state name different devices"
     );
+    Ok(endpoint)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+pub(crate) async fn check_profile_for_restart(state_dir: &Path) -> Result<String> {
+    let dir = state_dir.join(DIR_NAME);
+    check_local_profile(&dir, &load(&dir)?).await
+}
+
+/// The downloaded candidate also checks the pinned relay from a throwaway identity.
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+pub async fn check_profile_for_update(state_dir: &Path) -> Result<String> {
+    let dir = state_dir.join(DIR_NAME);
+    let profile = load(&dir)?;
+    let endpoint = check_local_profile(&dir, &profile).await?;
     let bind = SocketAddr::from(([0, 0, 0, 0], 0));
     tokio::time::timeout(Duration::from_secs(40), check_relay(&profile.locator, bind))
         .await

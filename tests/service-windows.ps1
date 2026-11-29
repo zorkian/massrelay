@@ -377,9 +377,10 @@ public static class MassRelayFixtureJob {
         }
         Start-Sleep -Milliseconds 200
     } while ([DateTime]::UtcNow -lt $deadline)
-    Assert ($service.State -eq 'Running' -and $service.ProcessId -ne $first) 'restart did not replace the service process.'
+    $restartLog = Get-Content -LiteralPath $log -Raw -ErrorAction SilentlyContinue
+    Assert ($service.State -eq 'Running' -and $service.ProcessId -ne $first) "restart did not replace the service process. Worker log: $restartLog"
     Assert (Test-Runtime) 'The replacement runtime does not answer after restart.'
-    Assert (([IO.File]::ReadAllText($log) -match 'Restarted .*verified access')) 'The restart worker did not verify access.'
+    Assert ($restartLog -match 'Restarted .*verified access') "The restart worker did not verify access. Worker log: $restartLog"
 
     $stopped = Invoke-Device @('stop', '--force')
     Assert ($stopped.ExitCode -eq 0) "stop after restart failed: $($stopped.Error)"

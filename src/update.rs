@@ -2403,7 +2403,7 @@ pub async fn run(state_dir: &Path, force: bool) -> Result<i32> {
             request.restart && request.force && *expected == stamp,
             "the unresponsive service changed after restart was queued. Nothing was changed"
         );
-        let endpoint = cli::check_profile_for_update(&state_dir).await?;
+        let endpoint = cli::check_profile_for_restart(&state_dir).await?;
         let version = program_version(&program)?;
         (
             Identity {
@@ -2481,30 +2481,19 @@ pub async fn run(state_dir: &Path, force: bool) -> Result<i32> {
             crate::visible(&on_disk)
         );
         if request.restart {
-            let version =
-                Version::parse(&identity.version).context("read the installed release version")?;
-            let release = Release {
-                tag: format!("v{version}"),
-                version,
+            // Restart runs the same installed image. A plain restart with no peer routes
+            // can proceed offline because its hold will also refuse late sessions. A forced
+            // restart needs the relay for those sessions, including when status was unknown.
+            let endpoint = if !request.force && witnesses.is_empty() {
+                cli::check_profile_for_restart(&state_dir).await?
+            } else {
+                cli::check_profile_for_update(&state_dir).await?
             };
-            let digest = sha256_file(&installed)?;
-            let (program, dir, endpoint) = (
-                installed.clone(),
-                state_dir.clone(),
-                identity.endpoint.clone(),
+            ensure!(
+                endpoint == identity.endpoint,
+                "the installed service and profile name different devices"
             );
-            let checked_digest = digest.clone();
-            blocking(move || {
-                preflight(
-                    &program,
-                    &checked_digest,
-                    &dir,
-                    &release,
-                    &endpoint,
-                    SELF_CHECK_TIMEOUT,
-                )
-            })
-            .await??;
+            let digest = sha256_file(&installed)?;
             staging.sweep();
             let saved = keep_previous(&staging, &installed)?;
             ensure!(
