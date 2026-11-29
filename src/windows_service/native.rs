@@ -323,7 +323,7 @@ impl super::InstallPlan {
         let message = super::handoff_message(approval, password.as_ref())?;
         queued_update::queue_install(
             &prepared.account,
-            Path::new(&prepared.dir),
+            (Path::new(&prepared.dir), &prepared.name),
             &prepared.binary,
             &command,
             &message,

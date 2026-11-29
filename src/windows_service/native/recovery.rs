@@ -13,8 +13,9 @@ use windows::{
             },
             TaskScheduler::{
                 IExecAction, IRegisteredTask, ITaskDefinition, ITaskFolder, ITaskService,
-                TASK_ACTION_EXEC, TASK_ACTION_TYPE, TASK_CREATE_OR_UPDATE, TASK_LOGON_S4U,
-                TASK_LOGON_TYPE, TASK_RUNLEVEL_HIGHEST, TASK_RUNLEVEL_TYPE, TaskScheduler,
+                TASK_ACTION_EXEC, TASK_ACTION_TYPE, TASK_CREATE_OR_UPDATE,
+                TASK_DONT_ADD_PRINCIPAL_ACE, TASK_LOGON_S4U, TASK_LOGON_TYPE,
+                TASK_RUNLEVEL_HIGHEST, TASK_RUNLEVEL_TYPE, TaskScheduler,
             },
             Variant::{VARIANT, VT_BSTR, VariantClear},
         },
@@ -83,11 +84,6 @@ impl Managed {
     }
 
     pub(crate) fn seal_recovery_file(&self, path: &Path) -> Result<()> {
-        use windows_sys::Win32::Security::{
-            DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION,
-            PROTECTED_DACL_SECURITY_INFORMATION, SetFileSecurityW,
-        };
-
         let configured = self.configured_recovery_dir()?.canonicalize()?;
         ensure!(
             path.parent()
@@ -97,38 +93,12 @@ impl Managed {
             "the recovery file is outside the protected worker directory"
         );
         admin_only(&configured, Role::Staging)?;
-        let account = Account::current()?;
-        let descriptor = Descriptor::parse(&task::protected_sddl(&account.sid))?;
-        let name = wide(path)?;
-        // SAFETY: the name and security descriptor are live for the call.
-        ensure!(
-            unsafe {
-                SetFileSecurityW(
-                    name.as_ptr(),
-                    OWNER_SECURITY_INFORMATION
-                        | DACL_SECURITY_INFORMATION
-                        | PROTECTED_DACL_SECURITY_INFORMATION,
-                    descriptor.0,
-                )
-            } != 0,
-            "protect {}: {}",
-            path.display(),
-            io::Error::last_os_error()
-        );
-        admin_only(path, Role::Program)
+        protect(path, &Account::current()?)
     }
 
     pub(crate) fn recovery_dir(&self) -> Result<PathBuf> {
         ensure!(is_administrator()?, ELEVATION_REQUIRED);
-        let account = Account::current()?;
-        let protected = Descriptor::parse(&task::protected_sddl(&account.sid))?;
-        let dirs = task::recovery_dirs(&program_data()?, &self.name);
-        for dir in &dirs {
-            create_protected(dir, &protected)?;
-        }
-        let [.., dir] = dirs;
-        admin_only(&dir, Role::Staging)?;
-        Ok(dir)
+        protected_dir(&self.name)
     }
 
     /// Register this profile's recovery worker to run `helper`, which reads `intent` beside
@@ -352,8 +322,53 @@ impl Managed {
     }
 }
 
+/// The protected directory of the service `service`, `recovery_dirs`, with each directory
+/// down to it that is missing created with the administrators' permissions, readable by
+/// this account. Refused if any account but the administrators and the system could change
+/// it or any directory above it. Only an elevated process can create one.
+pub(super) fn protected_dir(service: &str) -> Result<PathBuf> {
+    let account = Account::current()?;
+    let protected = Descriptor::parse(&task::protected_sddl(&account.sid))?;
+    let dirs = task::recovery_dirs(&program_data()?, service);
+    for dir in &dirs {
+        create_protected(dir, &protected)?;
+    }
+    let [.., dir] = dirs;
+    admin_only(&dir, Role::Staging)?;
+    Ok(dir)
+}
+
+/// Give `path`, a file in a protected directory, that directory's security of its own, as
+/// it is created (`task::protected_sddl`), and refuse it unless only administrators and the
+/// system can then change it.
+pub(super) fn protect(path: &Path, account: &Account) -> Result<()> {
+    use windows_sys::Win32::Security::{
+        DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
+        SetFileSecurityW,
+    };
+
+    let descriptor = Descriptor::parse(&task::protected_sddl(&account.sid))?;
+    let name = wide(path)?;
+    // SAFETY: the name and security descriptor are live for the call.
+    ensure!(
+        unsafe {
+            SetFileSecurityW(
+                name.as_ptr(),
+                OWNER_SECURITY_INFORMATION
+                    | DACL_SECURITY_INFORMATION
+                    | PROTECTED_DACL_SECURITY_INFORMATION,
+                descriptor.0,
+            )
+        } != 0,
+        "protect {}: {}",
+        path.display(),
+        io::Error::last_os_error()
+    );
+    admin_only(path, Role::Program)
+}
+
 /// `path`, which must be the regular file `name` in `dir`, reached without a link.
-fn in_recovery_dir(dir: &Path, path: &Path, name: &str) -> Result<PathBuf> {
+pub(super) fn in_recovery_dir(dir: &Path, path: &Path, name: &str) -> Result<PathBuf> {
     let metadata =
         fs::symlink_metadata(path).with_context(|| format!("find {}", path.display()))?;
     ensure!(
@@ -377,7 +392,7 @@ fn in_recovery_dir(dir: &Path, path: &Path, name: &str) -> Result<PathBuf> {
 /// directory above it, or if it is reached through a link. `leaf` is what it is: a program
 /// or file the worker reads, whose directory Windows also loads DLLs from, or a directory
 /// whose contents the worker runs or reads.
-fn admin_only(path: &Path, leaf: Role) -> Result<()> {
+pub(super) fn admin_only(path: &Path, leaf: Role) -> Result<()> {
     for (depth, part) in path.ancestors().enumerate() {
         let role = match (depth, leaf) {
             (0, role) => role,
@@ -410,7 +425,7 @@ fn admin_only(path: &Path, leaf: Role) -> Result<()> {
 
 /// Create the directory `path` with `descriptor`, unless something is there already, which
 /// is then left to `admin_only` to judge, never taken over.
-fn create_protected(path: &Path, descriptor: &Descriptor) -> Result<()> {
+pub(super) fn create_protected(path: &Path, descriptor: &Descriptor) -> Result<()> {
     let attributes = SECURITY_ATTRIBUTES {
         nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
         lpSecurityDescriptor: descriptor.0,
@@ -429,7 +444,7 @@ fn create_protected(path: &Path, descriptor: &Descriptor) -> Result<()> {
 
 /// The machine's shared program data directory, `%ProgramData%`, from the shell rather than
 /// from the environment.
-fn program_data() -> Result<PathBuf> {
+pub(super) fn program_data() -> Result<PathBuf> {
     let mut path = null_mut();
     // SAFETY: a known folder ID, no flags and no token; `path` receives a string freed below.
     let result = unsafe { SHGetKnownFolderPath(&FOLDERID_ProgramData, 0, null_mut(), &mut path) };
@@ -573,10 +588,10 @@ fn open_for(path: &Path, access: u32, flags: u32) -> Result<()> {
 }
 
 /// A security descriptor made from SDDL.
-struct Descriptor(*mut c_void);
+pub(super) struct Descriptor(pub(super) *mut c_void);
 
 impl Descriptor {
-    fn parse(sddl: &str) -> Result<Self> {
+    pub(super) fn parse(sddl: &str) -> Result<Self> {
         let text = wide(sddl)?;
         let mut descriptor = null_mut();
         // SAFETY: `text` is NUL-terminated and the output is writable.
@@ -624,7 +639,7 @@ impl Drop for Descriptor {
 }
 
 /// Now, as a `FILETIME` in 100-nanosecond units.
-fn now() -> u64 {
+pub(super) fn now() -> u64 {
     let mut time = FILETIME::default();
     // SAFETY: `time` is writable.
     unsafe { GetSystemTimeAsFileTime(&mut time) };
@@ -632,7 +647,7 @@ fn now() -> u64 {
 }
 
 /// The process of the Task Scheduler service.
-fn schedule_service_process() -> Result<u32> {
+pub(super) fn schedule_service_process() -> Result<u32> {
     let manager = manager(SC_MANAGER_CONNECT)?;
     let service = open(&manager, &wide("Schedule")?, SERVICE_QUERY_STATUS)?
         .context("Task Scheduler is not installed")?;
@@ -640,7 +655,7 @@ fn schedule_service_process() -> Result<u32> {
 }
 
 /// The process that created `pid`.
-fn parent_of(pid: u32) -> Result<u32> {
+pub(super) fn parent_of(pid: u32) -> Result<u32> {
     // SAFETY: plain arguments; the snapshot is closed below.
     let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
     ensure!(
@@ -669,10 +684,10 @@ fn parent_of(pid: u32) -> Result<u32> {
 }
 
 /// One process, held open, with its creation time.
-struct Process {
-    handle: HANDLE,
-    pid: u32,
-    created: u64,
+pub(super) struct Process {
+    pub(super) handle: HANDLE,
+    pub(super) pid: u32,
+    pub(super) created: u64,
 }
 
 impl Drop for Process {
@@ -682,16 +697,23 @@ impl Drop for Process {
     }
 }
 
+impl Process {
+    /// Its handle, which the caller then owns.
+    pub(super) fn into_handle(self) -> HANDLE {
+        ManuallyDrop::new(self).handle
+    }
+}
+
 /// What a process's token says about it.
-struct Token {
-    user: String,
-    batch: bool,
-    elevated: bool,
+pub(super) struct Token {
+    pub(super) user: String,
+    pub(super) batch: bool,
+    pub(super) elevated: bool,
 }
 
 impl Process {
     /// `None` if no process has the ID `pid`. `access` must include query access.
-    fn open(pid: u32, access: u32) -> Result<Option<Self>> {
+    pub(super) fn open(pid: u32, access: u32) -> Result<Option<Self>> {
         // SAFETY: plain arguments; a null handle reports failure.
         let handle = unsafe { OpenProcess(access | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
         if handle.is_null() {
@@ -719,7 +741,7 @@ impl Process {
     }
 
     /// Whether it still runs. Needs synchronize access.
-    fn alive(&self) -> Result<bool> {
+    pub(super) fn alive(&self) -> Result<bool> {
         // SAFETY: the handle is open.
         match unsafe { WaitForSingleObject(self.handle, 0) } {
             WAIT_TIMEOUT => Ok(true),
@@ -733,7 +755,7 @@ impl Process {
     }
 
     /// The drive-letter path of its executable.
-    fn image(&self) -> Result<String> {
+    pub(super) fn image(&self) -> Result<String> {
         let mut buffer = vec![0u16; 32_768];
         let mut len = buffer.len() as u32;
         // SAFETY: the handle has query access and the buffer is writable for `len` units.
@@ -753,7 +775,7 @@ impl Process {
         Ok(String::from_utf16_lossy(&buffer[..len as usize]))
     }
 
-    fn token(&self) -> Result<Token> {
+    pub(super) fn token(&self) -> Result<Token> {
         let mut token = null_mut();
         // SAFETY: the handle has query access; `token` is closed below.
         ensure!(
@@ -879,15 +901,15 @@ impl Drop for Text {
 }
 
 /// Task Scheduler's root folder. Declared before `_com`, so it is released first.
-struct Scheduler {
-    folder: ITaskFolder,
+pub(super) struct Scheduler {
+    pub(super) folder: ITaskFolder,
     #[cfg(test)]
     service: ITaskService,
     _com: Com,
 }
 
 impl Scheduler {
-    fn connect() -> Result<Self> {
+    pub(super) fn connect() -> Result<Self> {
         let com = Com::init()?;
         // SAFETY: COM is initialized on this thread.
         let service: ITaskService =
@@ -908,7 +930,7 @@ impl Scheduler {
         })
     }
 
-    fn task(&self, name: &str) -> Result<Option<IRegisteredTask>> {
+    pub(super) fn task(&self, name: &str) -> Result<Option<IRegisteredTask>> {
         // SAFETY: a live folder.
         match unsafe { self.folder.GetTask(&BSTR::from(name)) } {
             Ok(task) => Ok(Some(task)),
@@ -919,14 +941,24 @@ impl Scheduler {
 
     /// Create or replace the task, with its own security descriptor.
     fn register(&self, name: &str, definition: &Definition) -> Result<IRegisteredTask> {
-        let (empty, sddl) = (VARIANT::default(), Text::new(&definition.sddl()));
+        self.register_xml(name, &definition.xml()?, &definition.sddl())
+    }
+
+    /// Create or replace the task `xml` defines, with the security descriptor `sddl`.
+    pub(super) fn register_xml(
+        &self,
+        name: &str,
+        xml: &str,
+        sddl: &str,
+    ) -> Result<IRegisteredTask> {
+        let (empty, sddl) = (VARIANT::default(), Text::new(sddl));
         // SAFETY: a live folder; an empty user takes the XML's principal, and an S4U logon
         // stores no password.
         unsafe {
             self.folder.RegisterTask(
                 &BSTR::from(name),
-                &BSTR::from(definition.xml()?.as_str()),
-                TASK_CREATE_OR_UPDATE.0,
+                &BSTR::from(xml),
+                TASK_CREATE_OR_UPDATE.0 | TASK_DONT_ADD_PRINCIPAL_ACE.0,
                 &empty,
                 &empty,
                 TASK_LOGON_S4U,
@@ -949,8 +981,8 @@ impl Scheduler {
 }
 
 /// What a registered task runs, and as whom.
-struct Registered {
-    ours: bool,
+pub(super) struct Registered {
+    pub(super) ours: bool,
     /// Every action's type, path and arguments.
     actions: Vec<(TASK_ACTION_TYPE, String, String)>,
     user: String,
@@ -959,7 +991,7 @@ struct Registered {
 }
 
 impl Registered {
-    fn read(task: &IRegisteredTask) -> Result<Self> {
+    pub(super) fn read(task: &IRegisteredTask) -> Result<Self> {
         // SAFETY: a live task.
         Self::of(&unsafe { task.Definition() }?)
     }
@@ -1003,22 +1035,31 @@ impl Registered {
         })
     }
 
-    /// Whether its one action runs what `definition` runs.
-    fn runs(&self, definition: &Definition) -> Result<bool> {
-        let (command, arguments) = (definition.command()?, definition.arguments()?);
-        Ok(matches!(
+    /// Whether its one action runs `command` with `arguments`.
+    fn runs_program(&self, command: &str, arguments: &str) -> bool {
+        matches!(
             &self.actions[..],
             [(TASK_ACTION_EXEC, path, given)]
-                if path.eq_ignore_ascii_case(&command) && *given == arguments
-        ))
+                if path.eq_ignore_ascii_case(command) && given == arguments
+        )
     }
 
     /// Whether it is the task `definition` describes: one `massrelay update` registered, that
     /// runs the helper with an S4U logon of the account, elevated.
     fn is(&self, definition: &Definition) -> Result<bool> {
+        self.is_program(
+            &definition.command()?,
+            &definition.arguments()?,
+            definition.account,
+        )
+    }
+
+    /// Whether it is a task `massrelay update` registered that runs `command` with
+    /// `arguments` alone, with an S4U logon of `account`, elevated.
+    pub(super) fn is_program(&self, command: &str, arguments: &str, account: &str) -> Result<bool> {
         Ok(self.ours
-            && self.runs(definition)?
-            && self.user_is(definition.account)?
+            && self.runs_program(command, arguments)
+            && self.user_is(account)?
             && self.logon == TASK_LOGON_S4U
             && self.level == TASK_RUNLEVEL_HIGHEST)
     }
@@ -1040,17 +1081,20 @@ fn check_registered(task: &IRegisteredTask, definition: &Definition) -> Result<(
         Registered::read(task)?.is(definition)?,
         "Task Scheduler did not register the recovery worker as it was defined"
     );
+    check_task_security(task, "the elevated recovery worker's task")
+}
+
+/// Refuse `task`, `what`, if its security lets anyone but the administrators and the system
+/// change it.
+pub(super) fn check_task_security(task: &IRegisteredTask, what: &str) -> Result<()> {
     // SAFETY: a live task.
     let sddl = unsafe {
         task.GetSecurityDescriptor((OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION) as i32)
     }
-    .context("read the recovery worker's task security")?;
-    let security = Descriptor::parse(&sddl.to_string())?.security("the recovery task")?;
+    .with_context(|| format!("read the security of {what}"))?;
+    let security = Descriptor::parse(&sddl.to_string())?.security(what)?;
     if let Some(sid) = task::unelevated_writer(&security, Role::Program) {
-        bail!(
-            "{} could change the elevated recovery worker's task",
-            describe(sid)
-        );
+        bail!("{} could change {what}", describe(sid));
     }
     Ok(())
 }

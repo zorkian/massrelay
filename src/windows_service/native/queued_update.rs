@@ -19,9 +19,15 @@
 //! (`wait_for_activation`). If the command ends first the pipe closes, and the updater exits
 //! and releases the lock.
 //!
-//! It runs with the token of the process that queues it. Nothing is registered with Windows
-//! and no permission changes. A token that may not start the service is refused before
+//! It runs with the token of the process that queues it. Ordinarily nothing is registered
+//! with Windows, and no permission changes. A token that may not start the service is refused before
 //! anything is created: its update would leave the device stopped once the daemon retired.
+//!
+//! A job object that forbids leaving it makes Windows refuse to create the process outside
+//! it. Then, for an elevated command alone, the same process is created by a relay that
+//! Task Scheduler starts for the occasion, with the elevated token of an S4U logon of the
+//! same account (`relay`, and `handoff_relay` for why and how). It inherits the same gate,
+//! log and lock, and everything after its creation is as above.
 
 use std::io::Write as _;
 
@@ -39,8 +45,11 @@ use windows_sys::Win32::{
     },
 };
 
+use super::super::handoff_relay::Launch;
 use super::*;
 use crate::update::Service as _;
+
+mod relay;
 
 const START_REQUIRED: &str = "nothing was queued: the update could not confirm that this \
     account can start the service. Open an elevated MassRelay shell or PowerShell under the \
@@ -56,6 +65,7 @@ const ACTIVATION_LIMIT: Duration = Duration::from_secs(30);
 /// command that queued it has activated it, and fails if that does not happen. Any other
 /// update returns at once.
 pub fn wait_for_activation() -> Result<bool> {
+    relay::serve_if_relay()?;
     if env::var_os(GATE).is_none() {
         return Ok(false);
     }
@@ -66,6 +76,10 @@ pub fn wait_for_activation() -> Result<bool> {
 /// For `massrelay install` to call before it reads anything. A queued install waits to be
 /// activated and gets what it was handed; any other install gets nothing.
 pub fn handoff() -> Result<Option<Handoff>> {
+    ensure!(
+        !relay::is_relay(),
+        "the handoff relay does not install; it only starts what was queued"
+    );
     if env::var_os(installer::QUEUED).is_none() {
         return Ok(None);
     }
@@ -75,19 +89,19 @@ pub fn handoff() -> Result<Option<Handoff>> {
     Ok(Some(Handoff { approval, password }))
 }
 
-/// Start `command`, the install of the profile in `dir`, detached from this session, handing
-/// it `message`. The caller has checked that only this account and administrators control
-/// `program` and `dir`. Returns the path of its log.
+/// Start `command`, the install of the profile in `dir`, whose service is `service`,
+/// detached from this session, handing it `message`. The caller has checked that only this
+/// account and administrators control `program` and `dir`. Returns the path of its log.
 pub(super) fn queue_install(
     account: &Account,
-    dir: &Path,
+    (dir, service): (&Path, &str),
     program: &str,
     command: &str,
     message: &Secret<u8>,
 ) -> Result<String> {
     queue(
         account,
-        dir,
+        (dir, service),
         program,
         command,
         (installer::QUEUED, None),
@@ -97,10 +111,11 @@ pub(super) fn queue_install(
 }
 
 /// Start `command` as a gated process outside every job, and activate it, followed by
-/// `message`.
+/// `message`. If this session's job forbids leaving it, the profile's handoff relay starts
+/// the process instead.
 fn queue(
     account: &Account,
-    dir: &Path,
+    (dir, service): (&Path, &str),
     program: &str,
     command: &str,
     (gate, active): (&str, Option<&str>),
@@ -110,26 +125,40 @@ fn queue(
     let lock = queue_lock(account, dir)?;
     let log = new_log(account, dir, log_name)?;
     let latest = dir.join(log_name);
+    let launch = launch(
+        program,
+        command,
+        env::vars_os()
+            .filter(|(name, _)| {
+                !name
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case(crate::update::QUEUED_ACCESS)
+            })
+            .chain(
+                active
+                    .into_iter()
+                    .map(|value| (crate::update::QUEUED_ACCESS.into(), value.into())),
+            ),
+        gate,
+        CREATE_BREAKAWAY_FROM_JOB,
+    )?;
+    let state_dir = super::super::plain(dir)?;
     let path = super::super::start_logged(log, &latest, |log| {
-        let mut worker = Gated::create(
-            program,
-            command,
-            env::vars_os()
-                .filter(|(name, _)| {
-                    !name
-                        .to_string_lossy()
-                        .eq_ignore_ascii_case(crate::update::QUEUED_ACCESS)
-                })
-                .chain(
-                    active
-                        .into_iter()
-                        .map(|value| (crate::update::QUEUED_ACCESS.into(), value.into())),
-                ),
-            log,
-            &lock,
-            gate,
-            CREATE_BREAKAWAY_FROM_JOB,
-        )?;
+        let mut worker = Gated::start(&launch, log, &lock, |handles, refused| {
+            if let Some(error) = refused
+                && !relay::breakaway_denied(&launch, &error)?
+            {
+                return Err(error);
+            }
+            let relay = relay::Relay {
+                account,
+                service,
+                state_dir: &state_dir,
+            };
+            relay
+                .start(&launch, handles)
+                .context("start the detached process through Task Scheduler")
+        })?;
         worker
             .require_no_job()
             .and_then(|()| worker.activate(message))
@@ -165,7 +194,7 @@ impl Managed {
         let command = super::super::update_command_line(&program, &self.dir)?;
         queue(
             &account,
-            Path::new(&self.dir),
+            (Path::new(&self.dir), &self.name),
             &program,
             &command,
             (GATE, Some(active)),
@@ -288,12 +317,89 @@ struct Gated {
     gate: io::PipeWriter,
 }
 
+/// What `CreateProcessW` takes to create `application` under this process's own token, with a
+/// hidden console of its own, in the system directory, with `variables` except those that
+/// place it in this session, and the variable `waits`, which tells it to wait for `activate`.
+fn launch(
+    application: &str,
+    command: &str,
+    variables: impl Iterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+    waits: &str,
+    flags: u32,
+) -> Result<Launch> {
+    let variables = variables
+        .filter(|(name, _)| {
+            [GATE, installer::QUEUED]
+                .iter()
+                .all(|gate| !name.eq_ignore_ascii_case(gate))
+        })
+        .chain([(waits.into(), "1".into())]);
+    Ok(Launch {
+        application: wide(application)?,
+        command: wide(command)?,
+        directory: wide(system_directory()?)?,
+        environment: super::super::environment_block(variables, |text| {
+            text.encode_wide().collect()
+        }),
+        flags,
+    })
+}
+
+/// Create the process `launch` describes, with `handles`, its input, its output and a handle
+/// it holds, which this process owns, as the only handles it inherits. They are made
+/// inheritable here. An error that `CreateProcessW` reports is an `io::Error`.
+fn spawn(launch: &Launch, handles: [HANDLE; 3]) -> Result<PROCESS_INFORMATION> {
+    for handle in handles {
+        // SAFETY: the handle is open.
+        ensure!(
+            unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) } != 0,
+            "prepare the handles the update inherits: {}",
+            io::Error::last_os_error()
+        );
+    }
+    let mut inherit = Inherit::only(&handles)?;
+    let mut startup = STARTUPINFOEXW::default();
+    startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
+    startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    startup.StartupInfo.hStdInput = handles[0];
+    startup.StartupInfo.hStdOutput = handles[1];
+    startup.StartupInfo.hStdError = handles[1];
+    startup.lpAttributeList = inherit.list.as_mut_ptr().cast();
+    // `CreateProcessW` may write to the command line.
+    let mut command = launch.command.clone();
+    let mut process = PROCESS_INFORMATION::default();
+    // SAFETY: every string is NUL-terminated, the command line is writable, the environment
+    // block ends with two NULs, and these, the attribute list and the inherited handles live
+    // until the call returns.
+    let created = unsafe {
+        CreateProcessW(
+            launch.application.as_ptr(),
+            command.as_mut_ptr(),
+            null(),
+            null(),
+            1,
+            launch.flags
+                | CREATE_NO_WINDOW
+                | CREATE_NEW_PROCESS_GROUP
+                | CREATE_UNICODE_ENVIRONMENT
+                | EXTENDED_STARTUPINFO_PRESENT,
+            launch.environment.as_ptr().cast(),
+            launch.directory.as_ptr(),
+            &startup.StartupInfo,
+            &mut process,
+        )
+    };
+    if created == 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    Ok(process)
+}
+
 impl Gated {
-    /// Create `application` under this process's own token, with a hidden console of its own,
-    /// in the system directory, with a new gate as its input and `log` as both outputs,
-    /// inheriting those and `held` alone, and with `variables` except those that place it in
-    /// this session. It runs at once, and is told by the variable `waits` to wait for
-    /// `activate`.
+    /// Create `application` as `launch` does, with a new gate as its input and `log` as both
+    /// outputs, inheriting those and `held` alone. It runs at once, and is told by the
+    /// variable `waits` to wait for `activate`.
+    #[cfg(test)]
     fn create(
         application: &str,
         command: &str,
@@ -303,91 +409,68 @@ impl Gated {
         waits: &str,
         flags: u32,
     ) -> Result<Self> {
-        // Neither end is inheritable; the reading end alone is made so, below.
+        let launch = launch(application, command, variables, waits, flags)?;
+        Self::start(&launch, log, held, |_, refused| {
+            Err(refused.unwrap_or_else(|| anyhow!("the test worker stayed in a job")))
+        })
+    }
+
+    /// Create the process `launch` describes, with a new gate as its input and `log` as both
+    /// outputs, inheriting those and `held` alone. If Windows refuses, `refused` is given
+    /// those handles and the refusal, and may create the process otherwise.
+    fn start(
+        launch: &Launch,
+        log: &File,
+        held: &File,
+        refused: impl FnOnce([HANDLE; 3], Option<anyhow::Error>) -> Result<Owned>,
+    ) -> Result<Self> {
+        // Neither end is inheritable; the reading end alone is made so, by `spawn`.
         let (input, gate) = io::pipe().context("create the update's gate")?;
         let handles = [
             input.as_raw_handle(),
             log.as_raw_handle(),
             held.as_raw_handle(),
         ];
-        for handle in handles {
-            // SAFETY: the handle is open.
-            ensure!(
-                unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) }
-                    != 0,
-                "prepare the handles the update inherits: {}",
-                io::Error::last_os_error()
-            );
-        }
-        let mut inherit = Inherit::only(&handles)?;
-        let mut startup = STARTUPINFOEXW::default();
-        startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
-        startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
-        startup.StartupInfo.hStdInput = handles[0];
-        startup.StartupInfo.hStdOutput = handles[1];
-        startup.StartupInfo.hStdError = handles[1];
-        startup.lpAttributeList = inherit.list.as_mut_ptr().cast();
-
-        let variables = variables
-            .filter(|(name, _)| {
-                [GATE, installer::QUEUED]
-                    .iter()
-                    .all(|gate| !name.eq_ignore_ascii_case(gate))
-            })
-            .chain([(waits.into(), "1".into())]);
-        let environment =
-            super::super::environment_block(variables, |text| text.encode_wide().collect());
-
-        let (application, mut command) = (wide(application)?, wide(command)?);
-        let directory = wide(system_directory()?)?;
-        let mut process = PROCESS_INFORMATION::default();
-        // SAFETY: every string is NUL-terminated, the command line is writable, the
-        // environment block ends with two NULs, and these, the attribute list and the two
-        // inherited handles live until the call returns.
-        let created = unsafe {
-            CreateProcessW(
-                application.as_ptr(),
-                command.as_mut_ptr(),
-                null(),
-                null(),
-                1,
-                flags
-                    | CREATE_NO_WINDOW
-                    | CREATE_NEW_PROCESS_GROUP
-                    | CREATE_UNICODE_ENVIRONMENT
-                    | EXTENDED_STARTUPINFO_PRESENT,
-                environment.as_ptr().cast(),
-                directory.as_ptr(),
-                &startup.StartupInfo,
-                &mut process,
-            )
+        let process = match spawn(launch, handles) {
+            Ok(process) => {
+                drop(Owned(process.hThread));
+                let process = Owned(process.hProcess);
+                // A nested job can permit leaving only some of its enclosing jobs.
+                if launch.flags & CREATE_BREAKAWAY_FROM_JOB != 0 && Self::in_job(&process)? {
+                    ensure!(
+                        Self::stop(&process),
+                        "the worker that stayed in a job did not end. Nothing was queued"
+                    );
+                    refused(handles, None)?
+                } else {
+                    process
+                }
+            }
+            Err(error) => refused(handles, Some(error)).context(
+                "start the detached process (a job object around this shell may forbid \
+                 leaving it)",
+            )?,
         };
-        ensure!(
-            created != 0,
-            "start the detached process (a job object around this shell may forbid leaving \
-             it): {}",
-            io::Error::last_os_error()
-        );
-        drop(Owned(process.hThread));
-        Ok(Self {
-            process: Owned(process.hProcess),
-            gate,
-        })
+        Ok(Self { process, gate })
     }
 
     /// A job object can end its processes when the session or daemon that owns it ends, and
     /// the limits of an enclosing job cannot be read from here. So the process must be in
     /// none.
-    fn require_no_job(&self) -> Result<()> {
+    fn in_job(process: &Owned) -> Result<bool> {
         let mut member = 0;
         // SAFETY: the process handle is open; a null job asks about any job.
         ensure!(
-            unsafe { IsProcessInJob(self.process.0, null_mut(), &mut member) } != 0,
+            unsafe { IsProcessInJob(process.0, null_mut(), &mut member) } != 0,
             "check the new process's job membership: {}",
             io::Error::last_os_error()
         );
+        Ok(member != 0)
+    }
+
+    fn require_no_job(&self) -> Result<()> {
         ensure!(
-            member == 0,
+            !Self::in_job(&self.process)?,
             "nothing was queued: Windows kept the new process inside a job object, which could \
              end it along with this session or the service. Run the command in a MassRelay \
              shell opened with --elevated, or in an elevated PowerShell on this device"
@@ -405,10 +488,14 @@ impl Gated {
 
     /// End a refused process, and wait for it to let go of the lock and its log.
     fn end(&self) {
+        Self::stop(&self.process);
+    }
+
+    fn stop(process: &Owned) -> bool {
         // SAFETY: the process handle is open and grants termination and waiting.
         unsafe {
-            TerminateProcess(self.process.0, 1);
-            WaitForSingleObject(self.process.0, 10_000);
+            TerminateProcess(process.0, 1);
+            WaitForSingleObject(process.0, 10_000) == windows_sys::Win32::Foundation::WAIT_OBJECT_0
         }
     }
 }

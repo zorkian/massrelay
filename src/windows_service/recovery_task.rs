@@ -118,17 +118,16 @@ impl Definition<'_> {
     /// The task in Task Scheduler's XML schema. The time trigger's start is in the past, so
     /// it repeats from the moment the task is registered.
     pub fn xml(&self) -> Result<String> {
-        let (command, arguments) = (escape(&self.command()?), escape(&self.arguments()?));
-        let (description, account) = (escape(&self.description()), escape(self.account));
-        let directory = escape(self.system_dir);
-        Ok(format!(
-            r#"<?xml version="1.0" encoding="UTF-16"?>
-<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
-  <RegistrationInfo>
-    <Author>massrelay update</Author>
-    <Description>{description}</Description>
-  </RegistrationInfo>
-  <Triggers>
+        task_xml(
+            &self.description(),
+            self.account,
+            (&self.command()?, &self.arguments()?, self.system_dir),
+            Some(REPEAT_EVERY_MINUTE),
+        )
+    }
+}
+
+const REPEAT_EVERY_MINUTE: &str = r#"  <Triggers>
     <TimeTrigger>
       <Repetition>
         <Interval>PT1M</Interval>
@@ -138,7 +137,32 @@ impl Definition<'_> {
       <Enabled>true</Enabled>
     </TimeTrigger>
   </Triggers>
-  <Principals>
+"#;
+
+/// A task in Task Scheduler's XML schema that runs one program, `(command, arguments,
+/// directory)`, as `account` with an S4U logon and its highest privileges, with `triggers`
+/// or, if there are none, only when it is asked to run.
+pub(super) fn task_xml(
+    description: &str,
+    account: &str,
+    (command, arguments, directory): (&str, &str, &str),
+    triggers: Option<&str>,
+) -> Result<String> {
+    let (command, arguments) = (escape(command), escape(arguments));
+    let (description, account) = (escape(description), escape(account));
+    let directory = escape(directory);
+    let (triggers, start_when_available) = match triggers {
+        Some(triggers) => (triggers, true),
+        None => ("", false),
+    };
+    Ok(format!(
+        r#"<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo>
+    <Author>massrelay update</Author>
+    <Description>{description}</Description>
+  </RegistrationInfo>
+{triggers}  <Principals>
     <Principal id="Author">
       <UserId>{account}</UserId>
       <LogonType>S4U</LogonType>
@@ -150,7 +174,7 @@ impl Definition<'_> {
     <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
     <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
     <AllowHardTerminate>true</AllowHardTerminate>
-    <StartWhenAvailable>true</StartWhenAvailable>
+    <StartWhenAvailable>{start_when_available}</StartWhenAvailable>
     <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>
     <IdleSettings>
       <StopOnIdleEnd>false</StopOnIdleEnd>
@@ -173,8 +197,7 @@ impl Definition<'_> {
   </Actions>
 </Task>
 "#
-        ))
-    }
+    ))
 }
 
 /// Text for an XML element.

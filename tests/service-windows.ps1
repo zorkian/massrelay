@@ -124,6 +124,31 @@ function Test-Runtime {
     (Invoke-Device @('status')).Output -match 'Runtime: running'
 }
 
+function Wait-Install {
+    param([string]$Log, [string]$Description)
+    $deadline = (Get-Date).AddSeconds(120)
+    do {
+        $said = [string](Get-Content -LiteralPath $Log -Raw -ErrorAction SilentlyContinue)
+        Assert (-not $said.Contains($secret)) 'The install log contains the password.'
+        if ($said -match 'MassRelay installation finished\.') {
+            return
+        }
+        Start-Sleep -Milliseconds 500
+    } while ((Get-Date) -lt $deadline)
+    throw "$Description did not finish. $said"
+}
+
+function Wait-InstallResult {
+    param($Result, [string]$Description)
+    Assert (-not ($Result.Output + $Result.Error).Contains($secret)) 'The installer printed the password.'
+    Assert ($Result.ExitCode -eq 0) "$Description failed: $($Result.Error)"
+    if ($Result.Output -match '(?m)^Install log[ \t]+([^\r\n]+)') {
+        Wait-Install -Log $Matches[1] -Description $Description
+        return
+    }
+    throw "$Description returned without queuing the install."
+}
+
 Push-Location $repository
 try {
     New-Item -ItemType Directory -Path (Split-Path $exe -Parent) | Out-Null
@@ -195,10 +220,43 @@ try {
     Assert ($logged.Output -match '\[audit\] device started') "Logs did not show the Windows service audit: $($logged.Output)"
     $first = $service.ProcessId
 
-    # From this independent console, a second install replaces the registration and restarts
-    # the one service.
+    # A second install replaces the registration. Put the dedicated CI PowerShell and its
+    # children in a job that forbids breakaway, independent of the runner's own job policy.
+    if ($env:GITHUB_ACTIONS -eq 'true') {
+        Add-Type -TypeDefinition @'
+using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+public static class MassRelayFixtureJob {
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr CreateJobObject(IntPtr attributes, IntPtr name);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool AssignProcessToJobObject(IntPtr job, IntPtr process);
+    [DllImport("kernel32.dll")]
+    private static extern IntPtr GetCurrentProcess();
+    [DllImport("kernel32.dll")]
+    private static extern bool CloseHandle(IntPtr handle);
+    public static void Restrict() {
+        IntPtr job = CreateJobObject(IntPtr.Zero, IntPtr.Zero);
+        if (job == IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error());
+        try {
+            if (!AssignProcessToJobObject(job, GetCurrentProcess()))
+                throw new Win32Exception(Marshal.GetLastWin32Error());
+        } finally {
+            CloseHandle(job);
+        }
+    }
+}
+'@
+        [MassRelayFixtureJob]::Restrict()
+    }
     $again = Invoke-Tool $exe $install $secret
-    Assert ($again.ExitCode -eq 0) "The second install failed: $($again.Error)"
+    Wait-InstallResult $again 'The second install'
+    if ($env:GITHUB_ACTIONS -eq 'true') {
+        $relayPath = Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) "MassRelay\Recovery\$name\handoff-relay.exe"
+        Assert (Test-Path -LiteralPath $relayPath -PathType Leaf) 'The restricted install did not stage the handoff relay.'
+    }
+    Assert (-not (Get-ScheduledTask -TaskPath '\' -TaskName "$name-Handoff" -ErrorAction SilentlyContinue)) 'The handoff task survived the reinstall.'
     Assert ([IO.File]::ReadAllText($sshConfig) -ceq $sshConfigAfterInstall) 'Reinstall changed the existing SSH config.'
     Assert (@(Get-TestService).Count -eq 1) 'The second install registered another service.'
     $service = Get-DeviceService $name
@@ -207,7 +265,7 @@ try {
     # Start from a custom shell so installing with the default requires a restart.
     $otherShell = Join-Path ([Environment]::SystemDirectory) 'cmd.exe'
     $custom = Invoke-Tool $exe ($install + @('--shell', $otherShell)) $secret
-    Assert ($custom.ExitCode -eq 0) "Installing the custom shell failed: $($custom.Error)"
+    Wait-InstallResult $custom 'Installing the custom shell'
     $service = Get-DeviceService $name
     Assert ($service.PathName.EndsWith("--shell `"$otherShell`"", [StringComparison]::OrdinalIgnoreCase)) "The service does not use the custom shell: $($service.PathName)"
 
@@ -259,14 +317,7 @@ try {
     Start-Sleep -Seconds 1
     $output = Get-Content -LiteralPath $hostedDone -Raw
     Assert ($output -eq 'ok') "Installing from a shell of the service failed: $output"
-    $installLog = Join-Path $state 'install.log'
-    $deadline = (Get-Date).AddSeconds(240)
-    do {
-        Start-Sleep -Milliseconds 500
-        $said = [string](Get-Content -LiteralPath $installLog -Raw)
-    } while ($said -notmatch 'MassRelay installation finished\.' -and (Get-Date) -lt $deadline)
-    Assert ($said -match 'MassRelay installation finished\.') "The detached install did not finish: $said"
-    Assert (-not $said.Contains($secret)) 'The install log contains the password.'
+    Wait-Install -Log (Join-Path $state 'install.log') -Description 'The detached install'
     $previous = $service.ProcessId
     $service = Get-DeviceService $name
     Assert ($service.State -eq 'Running' -and $service.ProcessId -ne $previous) 'The detached install did not restart the service.'
@@ -358,20 +409,23 @@ try {
     Pop-Location
     foreach ($service in Get-TestService) {
         if ($service.Name -match '^MassRelay-[0-9a-f]{16}$') {
-            $taskName = "$($service.Name)-Recovery"
             $recoveryDir = Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) "MassRelay\Recovery\$($service.Name)"
-            $helper = Join-Path $recoveryDir 'recovery-helper.exe'
-            $task = Get-ScheduledTask -TaskPath '\' -TaskName $taskName -ErrorAction SilentlyContinue
-            if ($task) {
-                Assert (@($task.Actions).Count -eq 1 -and $task.Actions[0].Execute.Trim('"') -eq $helper -and
-                    $task.Actions[0].Arguments -eq "--state-dir `"$state`" update") "The fixture recovery task has an unexpected action: $taskName"
-                Disable-ScheduledTask -InputObject $task | Out-Null
-                Stop-ScheduledTask -InputObject $task -ErrorAction SilentlyContinue
-                Unregister-ScheduledTask -InputObject $task -Confirm:$false
+            foreach ($suffix in 'Handoff', 'Recovery') {
+                $taskName = "$($service.Name)-$suffix"
+                $task = Get-ScheduledTask -TaskPath '\' -TaskName $taskName -ErrorAction SilentlyContinue
+                if ($task) {
+                    $helperFile = if ($suffix -eq 'Handoff') { 'handoff-relay.exe' } else { 'recovery-helper.exe' }
+                    $helper = Join-Path $recoveryDir $helperFile
+                    Assert (@($task.Actions).Count -eq 1 -and $task.Actions[0].Execute.Trim('"') -eq $helper -and
+                        $task.Actions[0].Arguments -eq "--state-dir `"$state`" update") "The fixture task has an unexpected action: $taskName"
+                    Disable-ScheduledTask -InputObject $task | Out-Null
+                    Stop-ScheduledTask -InputObject $task -ErrorAction SilentlyContinue
+                    Unregister-ScheduledTask -InputObject $task -Confirm:$false
+                }
             }
             if (Test-Path -LiteralPath $recoveryDir) {
                 # Delete only the files created for this fixture's unique service.
-                foreach ($leaf in 'recovery-helper.exe', 'recovery-worker.ack', 'recovery-intent.json', 'candidate-process.json') {
+                foreach ($leaf in 'handoff-relay.exe', 'recovery-helper.exe', 'recovery-worker.ack', 'recovery-intent.json', 'candidate-process.json') {
                     $path = Join-Path $recoveryDir $leaf
                     if (Test-Path -LiteralPath $path) {
                         Remove-Item -LiteralPath $path -Force

@@ -109,6 +109,8 @@ System OpenSSH must be running, reachable on IPv4 loopback, and have an Ed25519 
 
 On Windows, run `massrelay install --allow-administrator` in elevated PowerShell under the account that enrolled the device. An elevated MassRelay shell can open that PowerShell remotely. Confirm the changes and enter the account password when prompted. With `--password-stdin`, also pass `--yes`. The service starts before sign-in and uses Windows PowerShell by default. Rerun `install` if the account password changes.
 
+Windows also needs to allow the enrolling account to run an elevated recovery task when replacing a running service, including the **Log on as a batch job** right. If the task cannot start, MassRelay keeps the current service registration.
+
 To remove the service and MassRelay's SSH setup, run `massrelay uninstall` after stopping the profile from an access route independent of MassRelay. It lists the removals and asks first, with the same `--yes` option. Your enrollment, device keys, logs, the program, and your own SSH settings stay, as do the records that stop an old SSH alias from naming another device. The `Include` that `install` added to `~/.ssh/config` is removed with the last profile that needs it. Files that were changed since `install` wrote them are left in place and listed. If a removal fails partway, run `uninstall` again.
 
 ## See what's happening
@@ -141,6 +143,8 @@ The relay also hosts an encrypted mailbox for membership and invites. It can see
 Run `massrelay update` over MassRelay, SSH, or from a local terminal. It queues an independent worker and prints the log location. The worker verifies the download, saves the previous executable, and waits for active sessions and temporary exposures to end before it switches. Once the command says it is queued, close the sessions carrying it so the device can switch. Reconnect from a paired device after the switch.
 
 The worker checks fresh sessions from the peers connected before the switch. If there were no active sessions, any paired peer with a shell grant can provide the check. A peer on `0.6.0` can verify access automatically by briefly opening a shell using its existing grant. From an older peer, reconnect and run a command in a fresh shell. If the check fails, the worker restores the saved release. The recovery journal and log describe the result. The updater needs access to the public GitHub release and permission to restore the registered service.
+
+After a reboot, Linux and macOS resume pending service recovery when the user's service manager starts. On Windows, the recovery task can run before sign-in under the same account as the service.
 
 When starting the update on `0.5.10`, keep the MassRelay session open until the update log says it is waiting for the connection to end. Then close it and reconnect from your peer after the service switches. The staged candidate registers recovery during the older updater's self-check.
 

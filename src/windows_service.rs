@@ -44,6 +44,7 @@ use tempfile::NamedTempFile;
 
 use crate::{installer, private::runtime::Identity};
 
+mod handoff_relay;
 #[cfg(windows)]
 mod native;
 mod recovery_task;
