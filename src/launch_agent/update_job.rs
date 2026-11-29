@@ -64,6 +64,9 @@ pub(super) enum Command<'a> {
     Install {
         approval: &'a str,
     },
+    Uninstall {
+        approval: &'a str,
+    },
 }
 
 impl Command<'_> {
@@ -71,6 +74,7 @@ impl Command<'_> {
         match self {
             Self::Update { .. } => "update",
             Self::Install { .. } => "install",
+            Self::Uninstall { .. } => "uninstall",
         }
     }
 }
@@ -109,7 +113,7 @@ impl OneShot<'_> {
         // An update replaces the file at this path. An install only runs the program that is
         // already running, by the path its approval names.
         ensure!(
-            matches!(self.command, Command::Install { .. }) || program == self.program,
+            !matches!(self.command, Command::Update { .. }) || program == self.program,
             "{} is not the canonical path of a program; the update was not queued",
             self.program.display()
         );
@@ -156,18 +160,9 @@ impl OneShot<'_> {
             .with_context(|| format!("look for an earlier {name} job"))?;
         if printed.success {
             if !idle(&printed.stdout) {
-                // An update under way does what was asked. An install under way was
-                // confirmed by someone else's command, so this one is not queued.
-                ensure!(
-                    matches!(self.command, Command::Update { .. }),
-                    "an install is already queued or running as {target}; nothing was queued. \
-                     {follow}"
+                anyhow::bail!(
+                    "a maintenance worker is already queued or running as {target}. Nothing was queued. {follow}"
                 );
-                return Ok(format!(
-                    "An update is already queued or running as {target}; no other job was started. \
-                     {follow} If it is stuck, remove it with 'launchctl bootout {target}' and \
-                     run 'massrelay update' again."
-                ));
             }
             self.remove(&target, launchctl)?;
         }
@@ -200,10 +195,10 @@ impl OneShot<'_> {
         );
         Ok(match self.command {
             Command::Update { .. } => {
-                format!("Update queued in the background as {target}. {follow}")
+                format!("Worker {target}. {follow}")
             }
-            Command::Install { .. } => {
-                format!("The install now runs in the background as {target}. {follow}")
+            Command::Install { .. } | Command::Uninstall { .. } => {
+                format!("The {name} now runs in the background as {target}. {follow}")
             }
         })
     }
@@ -233,7 +228,7 @@ impl OneShot<'_> {
         // script text.
         let worker = match self.command {
             Command::Update { .. } => format!("export {}=1; ", crate::update::QUEUED),
-            Command::Install { .. } => String::new(),
+            Command::Install { .. } | Command::Uninstall { .. } => String::new(),
         };
         let script = escape_xml(&format!(
             "unset {HOST_ENV} {SSH_ENV}; {worker}exec \"$0\" \"$@\""
@@ -251,7 +246,7 @@ impl OneShot<'_> {
                 ),
             ),
             // The approval was shown to be confirmed; it is not secret.
-            Command::Install { approval } => (
+            Command::Install { approval } | Command::Uninstall { approval } => (
                 "\n    <string>--yes</string>".into(),
                 format!(
                     "\n  <key>EnvironmentVariables</key>\n  <dict>\n    <key>{}</key>\n    \
@@ -613,9 +608,17 @@ mod tests {
             let queued: Vec<_> = (0..8)
                 .map(|_| scope.spawn(|| job.queue_reading(&run, &no_lists)))
                 .collect();
-            for queued in queued {
-                queued.join().unwrap().unwrap();
-            }
+            let results: Vec<_> = queued
+                .into_iter()
+                .map(|queued| queued.join().unwrap())
+                .collect();
+            assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 1);
+            assert!(
+                results
+                    .iter()
+                    .filter_map(|result| result.as_ref().err())
+                    .all(|error| error.to_string().contains("already queued or running"))
+            );
         });
         assert_eq!(Launchd::changes(&launchd), ["bootstrap", "kickstart"]);
 
@@ -656,7 +659,7 @@ mod tests {
         fs::write(&log, "waiting")?;
         for state in [RUNNING, "x = {\n\tstate = spawn scheduled\n}", "x = {\n}"] {
             launchd.lock().unwrap().job = Some(state.into());
-            queue()?;
+            assert!(queue().is_err(), "{state}");
             assert!(Launchd::changes(&launchd).is_empty(), "{state}");
             assert_eq!(fs::read_to_string(&log)?, "waiting");
         }

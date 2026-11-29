@@ -654,7 +654,7 @@ pub fn plan_uninstall(dir: &Path) -> Result<UninstallPlan> {
     let (units, unit) = profile_unit(&dir)?;
     let path = units.join(&unit);
     let (found, text) = manage(&dir, &unit, &path, |removal| {
-        let found = removal.inspect()?;
+        let found = removal.inspect_for_removal(false)?;
         let text = removal.describe(&found);
         Ok((found, text))
     })?;
@@ -762,6 +762,10 @@ impl Removal<'_> {
     /// Establish that everything to be stopped or removed is this profile's, and that doing so
     /// is safe now. Changes nothing.
     fn inspect(&self) -> Result<Found> {
+        self.inspect_for_removal(true)
+    }
+
+    fn inspect_for_removal(&self, enforce_origin: bool) -> Result<Found> {
         let (unit, path) = (self.unit, self.path.display());
         let file = unit_file(self.path)?;
         if let Some(file) = &file {
@@ -830,7 +834,8 @@ impl Removal<'_> {
             .and_then(|pid| pid.parse::<u32>().ok())
             .filter(|&pid| pid != 0);
         ensure!(
-            !in_unit(self.cgroups, unit) && (main.is_none() || main != self.shell_host),
+            !enforce_origin
+                || (!in_unit(self.cgroups, unit) && (main.is_none() || main != self.shell_host)),
             HOSTED
         );
         // A queued update may be exchanging the program, and starts the service itself.
@@ -977,6 +982,25 @@ impl Managed {
         verify_worker(&self.update_unit(), "update")
     }
 
+    pub(crate) fn queue_uninstall(&self, program: &Path, approval: &str) -> Result<String> {
+        let unit = install_unit(&self.unit);
+        let mut environment = vec![(installer::QUEUED, OsString::from(approval))];
+        environment.extend(
+            ["HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME"]
+                .into_iter()
+                .filter_map(|name| Some((name, env::var_os(name)?))),
+        );
+        start_detached(
+            &unit,
+            program,
+            &self.dir,
+            &["uninstall", "--yes"],
+            &environment,
+            &[],
+        )?;
+        Ok(format!("journalctl --user -u {unit}"))
+    }
+
     pub(crate) fn verify_install_worker(&self) -> Result<()> {
         verify_worker(&install_unit(&self.unit), "install")
     }
@@ -1003,7 +1027,7 @@ impl Managed {
         )
         .context("start detached MassRelay update with systemd-run")?;
         Ok(format!(
-            "Update queued as {unit}. Update log     journalctl --user -u {unit}"
+            "Worker {unit}. Maintenance log     journalctl --user -u {unit}"
         ))
     }
 

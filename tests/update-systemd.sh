@@ -64,15 +64,15 @@ printf '%s\n' 'Updater acceptance against systemd passed.'
 
 # Install from a shell of the running service, as a peer's builtin shell is: a copy of the
 # program elsewhere needs the service restarted onto it, which ends that shell. The install
-# hands the restart to a detached unit, which has to find the new service serving before it
-# counts it, and could otherwise put the previous one back.
+# hands the restart to a detached unit once --force authorizes the disconnection. The
+# worker verifies the restarted service and can put the previous one back.
 before=$(systemctl --user show --property=MainPID --value "$unit")
 [ "${before:-0}" -gt 0 ] || fail "The service is not running before the carried install."
 next="$root/next"
 mkdir -m 755 "$next"
 install -m 755 "$binary" "$next/massrelay"
 finisher=$(printf '%s' "$unit" | sed 's/^massrelay-client/massrelay-install/')
-said=$(MASSRELAY_SHELL_HOST=$before "$next/massrelay" --state-dir "$state" install --yes 2>&1) ||
+said=$(MASSRELAY_SHELL_HOST=$before "$next/massrelay" --state-dir "$state" install --yes --force 2>&1) ||
     fail "The carried install was refused: $said"
 case $said in
 *Queued.*) ;;

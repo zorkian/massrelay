@@ -4,6 +4,138 @@ use std::io::{self, BufRead, IsTerminal, Write};
 
 use anyhow::{Context, Result, ensure};
 
+pub(crate) fn busy(command: &str, connections: usize, exposures: usize) -> String {
+    format!(
+        "There are active sessions or temporary exposures ({connections} connections, \
+         {exposures} exposures). Nothing was changed. Rerun 'massrelay {command} --force' \
+         to allow the command to disconnect them."
+    )
+}
+
+pub(crate) fn check_activity(
+    command: &str,
+    status: &crate::private::runtime::StatusView,
+) -> Result<()> {
+    let (connections, exposures) = status.activity.map_or(
+        (status.connections.len(), status.exposures.len()),
+        |activity| {
+            (
+                activity.connections.max(status.connections.len()),
+                activity.exposures,
+            )
+        },
+    );
+    ensure!(
+        connections == 0 && exposures == 0,
+        "{}",
+        busy(command, connections, exposures)
+    );
+    Ok(())
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+pub(crate) async fn check_profile(dir: &std::path::Path, command: &str) -> Result<()> {
+    let profile = dir.join(crate::private::cli::DIR_NAME);
+    if !profile.is_dir() || crate::private::cli::claim_owner(dir).is_ok() {
+        return Ok(());
+    }
+    let status = profile_status(dir, command).await?;
+    check_activity(command, &status)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+async fn profile_status(
+    dir: &std::path::Path,
+    command: &str,
+) -> Result<crate::private::runtime::StatusView> {
+    crate::update::activity_status(dir).await.with_context(|| {
+        format!(
+            "could not check for active sessions. Nothing was changed. \
+             Rerun 'massrelay {command} --force' if you accept the risk of disconnection"
+        )
+    })
+}
+
+/// Older runtimes cannot keep admission reserved across a native service operation.
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+pub(crate) async fn check_reservation(dir: &std::path::Path, command: &str) -> Result<()> {
+    let status = profile_status(dir, command).await?;
+    check_activity(command, &status)?;
+    ensure!(
+        status.activity.is_some(),
+        "the running version cannot reserve an idle service. Nothing was changed. \
+         Upgrade it first, or rerun 'massrelay {command} --force' to allow disconnection"
+    );
+    Ok(())
+}
+
+/// Hold admission across a native service operation instead of racing a status snapshot.
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+pub(crate) async fn protect_idle(
+    dir: &std::path::Path,
+    command: &str,
+    expected: u32,
+) -> Result<tokio::net::TcpStream> {
+    use crate::private::runtime::{self, ControlReply, ControlRequest, UpdateReply, UpdateRequest};
+    let profile = dir.join(crate::private::cli::DIR_NAME);
+    let (socket, reply) = runtime::request(&profile, ControlRequest::Update(UpdateRequest::ProtectIdle))
+        .await
+        .with_context(|| format!(
+            "could not reserve an idle service. Nothing was changed. Update the running service, or rerun 'massrelay {command} --force' if it may disconnect sessions"
+        ))?;
+    match reply {
+        ControlReply::Update(UpdateReply::Held { identity, .. }) if identity.pid == expected => {
+            Ok(socket)
+        }
+        ControlReply::Update(UpdateReply::Busy {
+            connections,
+            exposures,
+            held: false,
+        }) => {
+            anyhow::bail!("{}", busy(command, connections, exposures))
+        }
+        _ => anyhow::bail!(
+            "could not reserve the installed service for {command}. Nothing was changed"
+        ),
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+pub(crate) async fn stop(dir: &std::path::Path, force: bool) -> Result<()> {
+    use crate::update::Manager;
+    if !force {
+        check_profile(dir, "stop").await?;
+    }
+    let host = crate::update::installed_service(dir)?;
+    let _maintenance = crate::installer::intent::lease(dir)?
+        .context("another maintenance operation is running for this profile")?;
+    ensure!(
+        !crate::installer::install_pending(dir)?
+            && !dir.join(crate::update::JOURNAL).try_exists()?,
+        "finish pending maintenance before stopping the service. Run 'massrelay install' to recover an interrupted install or 'massrelay update' to recover an interrupted update"
+    );
+    if !force && matches!(host.service().state()?, Manager::Running(_)) {
+        check_reservation(dir, "stop").await?;
+    }
+    require(
+        &format!(
+            "Stopping the background service for {} ends its sessions. Peers can reach it again after it starts.",
+            dir.display(),
+        ),
+        force,
+    )?;
+    let _idle = if force {
+        None
+    } else {
+        match host.service().state()? {
+            Manager::Running(pid) => Some(protect_idle(dir, "stop", pid).await?),
+            Manager::Stopped => return Ok(()),
+            Manager::Pending(state) => anyhow::bail!("the service is {state}. Nothing was changed"),
+        }
+    };
+    crate::background_service::control(dir, crate::ServiceAction::Stop)
+}
+
 /// Explain what a command takes away, and return only once that is accepted: by its
 /// `--force`, or by an answer typed at a terminal. Call it before changing anything.
 pub(crate) fn require(consequence: &str, force: bool) -> Result<()> {

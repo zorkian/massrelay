@@ -756,6 +756,17 @@ pub fn ended_reason(e: &Ended) -> (&'static str, Option<i32>) {
 /// Operation name, peer selector and service of a control command.
 pub fn operation(r: &ControlRequest) -> (&'static str, Option<&str>, Option<Service>) {
     match r {
+        ControlRequest::IfIdle {
+            request,
+            check_only,
+        } => {
+            if *check_only {
+                let (_, peer, service) = operation(request);
+                ("check_active_sessions", peer, service)
+            } else {
+                operation(request)
+            }
+        }
         ControlRequest::Status => ("status", None, None),
         ControlRequest::Peers => ("list_peers", None, None),
         ControlRequest::Ping { peer, .. } => ("ping", Some(peer), None),
@@ -786,6 +797,7 @@ pub fn operation(r: &ControlRequest) -> (&'static str, Option<&str>, Option<Serv
         ControlRequest::Expose { peer, service, .. } => ("expose", Some(peer), Some(*service)),
         ControlRequest::Update(UpdateRequest::Identify) => ("update_identify", None, None),
         ControlRequest::Update(UpdateRequest::Hold) => ("update_hold", None, None),
+        ControlRequest::Update(UpdateRequest::ProtectIdle) => ("maintenance_idle", None, None),
         ControlRequest::Update(UpdateRequest::HoldForce) => ("update_hold_force", None, None),
         ControlRequest::Update(UpdateRequest::Commit) => ("update_retire", None, None),
         ControlRequest::SshTunnel { .. } => ("ssh_tunnel_query", None, None),

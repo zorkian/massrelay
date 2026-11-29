@@ -609,7 +609,7 @@ impl<M: Mailbox + Send + Sync + 'static> Node<M> {
         self.routes.watch(conn).await;
     }
 
-    fn peers(&self) -> Peers<'_, '_, M> {
+    pub(super) fn peers(&self) -> Peers<'_, '_, M> {
         Peers::new(&self.device, &self.owner).expect("checked in Node::new")
     }
 
@@ -648,6 +648,10 @@ impl<M: Mailbox + Send + Sync + 'static> Node<M> {
     }
 
     /// Close admission for an update, allowing live sessions only with explicit consent.
+    pub fn activity(&self) -> Activity {
+        self.owner.activity()
+    }
+
     pub fn hold_admission(&self, force: bool) -> Result<AdmissionHold, Activity> {
         self.owner.hold_admission(force)
     }

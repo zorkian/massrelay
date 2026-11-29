@@ -164,21 +164,31 @@ fn in_remote_session() -> Result<bool> {
 
 #[cfg(windows)]
 fn in_remote_session() -> Result<bool> {
-    use std::{collections::HashMap, io, mem::size_of};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_REMOTESESSION};
 
+    // SAFETY: this metric takes no pointers and reports whether the session is remote desktop.
+    if unsafe { GetSystemMetrics(SM_REMOTESESSION) } != 0 {
+        return Ok(true);
+    }
+    let processes = windows_processes()?;
+    remote_ancestor(
+        |pid| Ok(processes.get(&pid).cloned()),
+        std::process::id(),
+        &executable()?,
+    )
+}
+
+#[cfg(windows)]
+fn windows_processes() -> Result<std::collections::HashMap<u32, (u32, String)>> {
+    use std::{collections::HashMap, io, mem::size_of};
     use windows_sys::Win32::{
         Foundation::{CloseHandle, ERROR_NO_MORE_FILES, HANDLE, INVALID_HANDLE_VALUE},
         System::Diagnostics::ToolHelp::{
             CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
             TH32CS_SNAPPROCESS,
         },
-        UI::WindowsAndMessaging::{GetSystemMetrics, SM_REMOTESESSION},
     };
 
-    // SAFETY: this metric takes no pointers and reports whether the session is remote desktop.
-    if unsafe { GetSystemMetrics(SM_REMOTESESSION) } != 0 {
-        return Ok(true);
-    }
     struct Snapshot(HANDLE);
     impl Drop for Snapshot {
         fn drop(&mut self) {
@@ -223,11 +233,31 @@ fn in_remote_session() -> Result<bool> {
             return Err(error).context("read the next process");
         }
     }
-    remote_ancestor(
-        |pid| Ok(processes.get(&pid).cloned()),
-        std::process::id(),
-        &executable()?,
-    )
+    Ok(processes)
+}
+
+#[cfg(windows)]
+pub(crate) fn require_idle_sshd(command: &str) -> Result<()> {
+    let processes = windows_processes().context("check for active Windows SSH sessions")?;
+    let sshd = |name: &str| matches!(name, "sshd.exe" | "sshd-session.exe" | "sshd-auth.exe");
+    let connections = processes
+        .values()
+        .filter(|(parent, name)| {
+            matches!(name.as_str(), "sshd-session.exe" | "sshd-auth.exe")
+                || (name == "sshd.exe"
+                    && processes
+                        .get(parent)
+                        .is_some_and(|(_, parent)| sshd(parent)))
+        })
+        .count();
+    let connections = connections.max(usize::from(
+        std::env::var_os(crate::private::SSH_ENV).is_some(),
+    ));
+    anyhow::ensure!(
+        connections == 0,
+        "There are active Windows SSH sessions. Restarting sshd can disconnect them. Nothing was changed. Rerun 'massrelay {command} --force' to allow it."
+    );
+    Ok(())
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]

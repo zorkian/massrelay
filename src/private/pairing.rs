@@ -526,15 +526,18 @@ impl Owner {
         self.hold_admission(false)
     }
 
+    pub fn activity(&self) -> Activity {
+        self.sessions
+            .inner
+            .lock()
+            .expect("sessions lock")
+            .activity()
+    }
+
     /// With explicit force consent, keep existing sessions alive until commit.
     pub fn hold_admission(&self, force: bool) -> Result<AdmissionHold, Activity> {
         let mut reg = self.sessions.inner.lock().expect("sessions lock");
-        let activity = Activity {
-            connections: reg.entries.values().filter(|e| e.service.is_none()).count(),
-            exposures: reg.holders.len(),
-            held: reg.hold.is_some(),
-            stopping: reg.stopping.is_some(),
-        };
+        let activity = reg.activity();
         if activity.held
             || activity.stopping
             || (!force && (!reg.entries.is_empty() || !reg.holders.is_empty()))
@@ -648,6 +651,19 @@ struct Registry {
 }
 
 impl Registry {
+    fn activity(&self) -> Activity {
+        Activity {
+            connections: self
+                .entries
+                .values()
+                .filter(|e| e.service.is_none())
+                .count(),
+            exposures: self.holders.len(),
+            held: self.hold.is_some(),
+            stopping: self.stopping.is_some(),
+        }
+    }
+
     fn snapshot(&self, peer: &EndpointKey) -> (u64, u64) {
         (self.epochs.get(peer).copied().unwrap_or(0), self.global)
     }
@@ -665,18 +681,7 @@ impl Registry {
         }
         let mut n = 0;
         for e in self.entries.values() {
-            let hit = match end {
-                Ending::Peer(p, _) => &e.peer == p,
-                Ending::PeerGeneration(p, g, _) => &e.peer == p && e.generation == *g,
-                Ending::PeerService(p, s, _) => &e.peer == p && e.service == Some(*s),
-                Ending::PeerDefault(p, s, _) => {
-                    e.via_default && &e.peer == p && e.service == Some(*s)
-                }
-                Ending::Default(s, _) => e.via_default && e.service == Some(*s),
-                Ending::Exposure(i, _) => e.exposure == Some(*i),
-                Ending::All(_) => true,
-            };
-            if hit && e.flag.set(end.reason()) {
+            if end.matches_entry(e) && e.flag.set(end.reason()) {
                 n += 1;
             }
         }
@@ -684,13 +689,7 @@ impl Registry {
         let ended: Vec<u64> = self
             .holders
             .iter()
-            .filter(|(_, h)| match end {
-                Ending::Peer(p, _) => &h.peer == p,
-                Ending::PeerGeneration(p, g, _) => &h.peer == p && h.generation == *g,
-                Ending::PeerService(p, s, _) => &h.peer == p && h.service == *s,
-                Ending::All(_) => true,
-                Ending::PeerDefault(..) | Ending::Default(..) | Ending::Exposure(..) => false,
-            })
+            .filter(|(_, holder)| end.matches_holder(holder))
             .map(|(i, _)| *i)
             .collect();
         for i in ended {
@@ -738,7 +737,7 @@ struct Sessions {
 }
 
 /// What kept `Owner::hold_if_idle` from closing admission.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Activity {
     /// Authorized connections, inbound and outbound, in any state.
     pub connections: usize,
@@ -1352,6 +1351,7 @@ pub struct Approved {
 pub struct Peers<'d, 'o, M: Mailbox> {
     device: &'d Device<M>,
     owner: &'o Owner,
+    idle: Option<&'static str>,
 }
 
 impl<'d, 'o, M: Mailbox> Peers<'d, 'o, M> {
@@ -1361,7 +1361,46 @@ impl<'d, 'o, M: Mailbox> Peers<'d, 'o, M> {
         if !same {
             return Err(PairError::Local("owner holds another profile".into()));
         }
-        Ok(Self { device, owner })
+        Ok(Self {
+            device,
+            owner,
+            idle: None,
+        })
+    }
+
+    pub(super) fn require_idle(mut self, command: &'static str) -> Self {
+        self.idle = Some(command);
+        self
+    }
+
+    pub(super) fn check_idle(&self, ending: &Ending) -> Result<(), PairError> {
+        let reg = self.running()?;
+        self.check_endings(&reg, std::slice::from_ref(ending))
+    }
+
+    fn check_endings(&self, reg: &Registry, endings: &[Ending]) -> Result<(), PairError> {
+        if let Some(command) = self.idle {
+            let connections = reg
+                .entries
+                .values()
+                .filter(|entry| {
+                    entry.flag.get().is_none() && endings.iter().any(|end| end.matches_entry(entry))
+                })
+                .count();
+            let exposures = reg
+                .holders
+                .values()
+                .filter(|holder| endings.iter().any(|end| end.matches_holder(holder)))
+                .count();
+            if connections != 0 || exposures != 0 {
+                return Err(PairError::Local(crate::access_confirmation::busy(
+                    command,
+                    connections,
+                    exposures,
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// Flag the sessions `e` ends and wake negotiations, under the registry
@@ -1474,6 +1513,7 @@ impl<'d, 'o, M: Mailbox> Peers<'d, 'o, M> {
                 |st: &mut PairingState| {
                     Self::scoped(&view, st)?;
                     let r = f(&reg, &view, st)?;
+                    self.check_endings(&reg, &r.1)?;
                     st.prune_grants();
                     super::fault::fail("pairing_save")?;
                     Ok::<_, PairError>(r)
@@ -1606,11 +1646,13 @@ impl<'d, 'o, M: Mailbox> Peers<'d, 'o, M> {
     /// already durable local cutoff in effect without staging a removal.
     pub fn cutoff(&self, peer: &EndpointKey) -> Result<Cutoff, PairError> {
         let mut reg = self.running()?;
+        let ending = Ending::Peer(*peer, "cut off".into());
+        self.check_endings(&reg, std::slice::from_ref(&ending))?;
         // 1. The durable local cutoff; only its failure fails the call.
         self.device.record_cutoff(peer)?;
         // 2. Signal it to every session and negotiation, still under the
         //    registry lock, before anything else can fail.
-        self.end(&mut reg, &Ending::Peer(*peer, "cut off".into()));
+        self.end(&mut reg, &ending);
         // 3. Decline the pairing (a failure here is reported, not fatal).
         let pairing_saved = (|| {
             let g = self.device.store().lock()?;
@@ -2409,7 +2451,7 @@ pub(in crate::private) async fn read_bounded(
     Ok(buf)
 }
 
-enum Ending {
+pub(super) enum Ending {
     Peer(EndpointKey, String),
     PeerGeneration(EndpointKey, u64, String),
     PeerService(EndpointKey, Service, String),
@@ -2422,6 +2464,28 @@ enum Ending {
 }
 
 impl Ending {
+    fn matches_entry(&self, e: &Entry) -> bool {
+        match self {
+            Ending::Peer(p, _) => &e.peer == p,
+            Ending::PeerGeneration(p, g, _) => &e.peer == p && e.generation == *g,
+            Ending::PeerService(p, s, _) => &e.peer == p && e.service == Some(*s),
+            Ending::PeerDefault(p, s, _) => e.via_default && &e.peer == p && e.service == Some(*s),
+            Ending::Default(s, _) => e.via_default && e.service == Some(*s),
+            Ending::Exposure(i, _) => e.exposure == Some(*i),
+            Ending::All(_) => true,
+        }
+    }
+
+    fn matches_holder(&self, h: &Holder) -> bool {
+        match self {
+            Ending::Peer(p, _) => &h.peer == p,
+            Ending::PeerGeneration(p, g, _) => &h.peer == p && h.generation == *g,
+            Ending::PeerService(p, s, _) => &h.peer == p && h.service == *s,
+            Ending::All(_) => true,
+            Ending::PeerDefault(..) | Ending::Default(..) | Ending::Exposure(..) => false,
+        }
+    }
+
     fn reason(&self) -> &str {
         match self {
             Ending::Peer(_, r)

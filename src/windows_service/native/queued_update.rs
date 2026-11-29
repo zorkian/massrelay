@@ -170,6 +170,26 @@ fn queue(
 }
 
 impl Managed {
+    pub(crate) fn queue_uninstall(&self, program: &Path, approval: &str) -> Result<String> {
+        self.trusts(program)?;
+        let account = Account::current()?;
+        ensure_trusted(&self.dir, Role::Holder, &account)?;
+        let program = super::super::plain(&program.canonicalize()?)?;
+        let command = format!(
+            "{} --state-dir {} uninstall --yes",
+            super::super::quote(&program)?,
+            super::super::quote(&self.dir)?
+        );
+        let message = super::super::handoff_message(approval, None)?;
+        queue_install(
+            &account,
+            (Path::new(&self.dir), &self.name),
+            &program,
+            &command,
+            &message,
+        )
+    }
+
     /// Start `program update` for this profile, detached from this session, and return the
     /// path of the log it writes: `update.log`, or the new file itself if that could not be
     /// replaced. Refused while an earlier queued update or its helper is still running.

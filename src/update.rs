@@ -81,7 +81,7 @@ use tokio::net::TcpStream;
 
 use crate::private::cli;
 use crate::private::runtime::{
-    self, CONTROL, ControlReply, ControlRequest, Identity, UpdateReply, UpdateRequest,
+    self, ControlReply, ControlRequest, Identity, UpdateReply, UpdateRequest,
 };
 use crate::wire;
 
@@ -131,6 +131,10 @@ pub trait Service: Send + Sync {
     /// Whether this incarnation still maps the verified replacement image.
     fn runs_candidate(&self, _pid: u32, _sha256: &str) -> bool {
         false
+    }
+    /// Verify the mapped image before forcibly retiring an unresponsive service.
+    fn runs_image(&self, pid: u32, _program: &Path, sha256: &str) -> bool {
+        self.runs_candidate(pid, sha256)
     }
     /// Stop the exact failed replacement, after rechecking its registration.
     fn stop_failed_candidate_stamped(&self, _program: &Path, _stamp: &str) -> Result<()> {
@@ -217,7 +221,7 @@ pub trait Host: Send + Sync {
     /// What answers the profile's authenticated local control channel now.
     fn identify(&self) -> Result<Identity>;
     /// Ask the runtime to close admission without interrupting existing sessions.
-    fn hold(&self) -> Result<Held>;
+    fn hold(&self, force: bool) -> Result<Held>;
     /// Whether no runtime owns the profile.
     fn released(&self) -> bool;
     /// Whether a previously authorized peer can open a session with this runtime.
@@ -247,8 +251,8 @@ impl<S: Service> Host for Live<S> {
             .block_on(identify(&self.state_dir.join(cli::DIR_NAME)))
     }
 
-    fn hold(&self) -> Result<Held> {
-        live_hold(&self.handle, &self.state_dir.join(cli::DIR_NAME))
+    fn hold(&self, force: bool) -> Result<Held> {
+        live_hold(&self.handle, &self.state_dir.join(cli::DIR_NAME), force)
     }
 
     fn released(&self) -> bool {
@@ -336,8 +340,16 @@ impl Hold for LiveHold {
 }
 
 /// Ask the runtime of `profile` to reserve the switch while sessions stay live.
-pub(crate) fn live_hold(handle: &tokio::runtime::Handle, profile: &Path) -> Result<Held> {
-    let request = ControlRequest::Update(UpdateRequest::HoldForce);
+pub(crate) fn live_hold(
+    handle: &tokio::runtime::Handle,
+    profile: &Path,
+    force: bool,
+) -> Result<Held> {
+    let request = ControlRequest::Update(if force {
+        UpdateRequest::HoldForce
+    } else {
+        UpdateRequest::Hold
+    });
     let (socket, reply) = handle
         .block_on(runtime::request(profile, request))
         .context("request the update handoff from the installed service")?;
@@ -428,7 +440,7 @@ pub(crate) fn check_ancestry(dir: &Path) -> Result<()> {
 /// Refuse an installed program that another account could rewrite in place: it must be a
 /// regular file, owned by this account or root, and writable by nobody else. It is checked
 /// before it is run for its version, saved for rollback, or replaced.
-fn check_program(installed: &Path) -> Result<()> {
+pub(crate) fn check_program(installed: &Path) -> Result<()> {
     regular(installed)?;
     #[cfg(unix)]
     {
@@ -1040,6 +1052,12 @@ pub(crate) struct Journal {
     witnesses: Access,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     retired_pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    force: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    restart: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    restart_stamp: Option<String>,
 }
 
 impl Journal {
@@ -1284,6 +1302,12 @@ pub(crate) async fn qualify_legacy_upgrade(profile: &Path, peers: &Access) -> bo
     route::wait(profile, peers, timing.verify / 2, timing.retry).await
 }
 
+pub(crate) async fn activity_status(
+    state_dir: &Path,
+) -> Result<crate::private::runtime::StatusView> {
+    route::status(&state_dir.join(cli::DIR_NAME)).await
+}
+
 /// Snapshot the authorized peers that could return after maintenance.
 pub(crate) async fn access_peers(state_dir: &Path) -> Result<Access> {
     let status = route::status(&state_dir.join(cli::DIR_NAME)).await?;
@@ -1504,7 +1528,38 @@ fn exchange(
         Legacy(String),
     }
     let expected = from.map_or(journal.candidate_version.as_str(), |image| &image.version);
-    let (identity, mut retire) = if !supports_live_handoff(expected) {
+    let force = from.is_none() || journal.force;
+    let (identity, mut retire) = if let Some(stamp) = &journal.restart_stamp
+        && from.is_some()
+    {
+        let checked = (|| {
+            let Manager::Running(pid) = service.state()? else {
+                bail!("the service is no longer running");
+            };
+            ensure!(
+                service.failed_candidate_identity(pid)? == *stamp
+                    && service.runs_image(pid, &journal.installed, &journal.previous_sha256),
+                "the unresponsive service changed since it was checked"
+            );
+            Ok::<_, anyhow::Error>(Identity {
+                pid,
+                executable: Some(
+                    journal
+                        .installed
+                        .to_str()
+                        .context("the path is not Unicode")?
+                        .into(),
+                ),
+                version: journal.previous_version.clone(),
+                endpoint: journal.endpoint.clone(),
+                held: false,
+            })
+        })();
+        match checked {
+            Ok(identity) => (identity, Retire::Legacy(stamp.clone())),
+            Err(error) => return Exchange::Refused(format!("{error:#}")),
+        }
+    } else if force && !supports_live_handoff(expected) {
         let identity = match host.identify() {
             Ok(identity) if identity.version == expected && !identity.held => identity,
             Ok(_) => {
@@ -1522,7 +1577,7 @@ fn exchange(
         };
         (identity, Retire::Legacy(stamp))
     } else {
-        match host.hold() {
+        match host.hold(force) {
             Ok(Held::Yes(hold)) => (hold.identity().clone(), Retire::Held(hold)),
             Ok(Held::Busy { held: true, .. }) => {
                 return Exchange::Refused("another update already holds this device".into());
@@ -1532,8 +1587,10 @@ fn exchange(
                 exposures,
                 ..
             }) => {
-                return Exchange::Refused(format!(
-                    "the runtime could not grant an update handoff ({connections} connections, {exposures} temporary exposures)"
+                return Exchange::Refused(crate::access_confirmation::busy(
+                    if journal.restart { "restart" } else { "update" },
+                    connections,
+                    exposures,
                 ));
             }
             Err(error) => {
@@ -1555,14 +1612,21 @@ fn exchange(
     }
     let installed = &journal.installed;
     let in_place = service.replaces_running();
-    if in_place && let Err(cause) = staging.place(&to.file, &to.sha256, installed) {
+    if in_place
+        && !journal.restart
+        && let Err(cause) = staging.place(&to.file, &to.sha256, installed)
+    {
         // The runtime serves on, and dropping any hold reopens admission.
         return match from {
             Some(from) if has_digest(installed, &from.sha256) => Exchange::Refused(cause),
             _ => Exchange::Begun(Some(cause)),
         };
     }
-    say("The update is ready. Disconnecting active sessions and ending temporary exposures.");
+    if force {
+        say(
+            "The handoff is ready. Active sessions and temporary exposures will end at the switch.",
+        );
+    }
     let (confirmed, lease) = match &mut retire {
         Retire::Held(hold) => (hold.commit(), hold.lease()),
         Retire::Legacy(stamp) => {
@@ -1594,6 +1658,7 @@ fn exchange(
         }
         _ if in_place => Exchange::Begun(None),
         // The program can be replaced only once the service manager says that nothing runs.
+        Serving::Stopped if journal.restart => Exchange::Begun(None),
         Serving::Stopped => Exchange::Begun(staging.place(&to.file, &to.sha256, installed).err()),
         Serving::Managed(_) => Exchange::Begun(Some(
             "the service was started again before its program could be replaced".into(),
@@ -1682,6 +1747,17 @@ fn revert(
         {
             put_back().map_err(|error| format!("{error}. {kept}"))?;
             launches(host, journal).map_err(|error| format!("{error}. {kept}"))?;
+            if journal.restart && journal.retired_pid.is_some_and(|pid| pid != identity.pid) {
+                let service = host.service();
+                let stamp = service
+                    .failed_candidate_identity(identity.pid)
+                    .map_err(|error| format!("{error:#}. {kept}"))?;
+                service
+                    .stop_failed_candidate_stamped(installed, &stamp)
+                    .map_err(|error| format!("{error:#}. {kept}"))?;
+                started(journal)?;
+                return Ok(Reverted::Restored);
+            }
             Ok(Reverted::Untouched)
         }
         Serving::Stopped => {
@@ -1830,7 +1906,12 @@ pub(crate) fn transact(
     let settled = match problem {
         Some(problem) => Err(problem),
         None => settle(host, &journal, &candidate, timing)
-            .and_then(|()| verify_access(host, &journal.witnesses, timing)),
+            .and_then(|()| {
+                if journal.restart && matches!(serving(host), Serving::Managed(identity) if Some(identity.pid) == journal.retired_pid) {
+                    return Err("the original service is still running".into());
+                }
+                verify_access(host, &journal.witnesses, timing)
+            }),
     };
     let cause = match settled {
         Ok(()) => {
@@ -2007,13 +2088,18 @@ impl Interrupt for Interrupts {
     }
 }
 
-fn record(service: &dyn Service, outcome: &'static str, reason: Option<&'static str>) {
+fn record(
+    service: &dyn Service,
+    operation: &'static str,
+    outcome: &'static str,
+    reason: Option<&'static str>,
+) {
     use crate::connection_log::{Audit, ConnectionLog};
     if let Ok(log) = ConnectionLog::open(Some(&service.events())) {
         log.audit(
             "service_control",
             Audit {
-                operation: "update",
+                operation,
                 outcome,
                 reason,
                 ..Audit::default()
@@ -2026,38 +2112,47 @@ fn record(service: &dyn Service, outcome: &'static str, reason: Option<&'static 
 /// Print how the update ended, record it, and choose the exit code.
 fn conclude(service: &dyn Service, journal: &Journal, outcome: Outcome) -> i32 {
     let (previous, candidate) = (&journal.previous_version, &journal.candidate_version);
-    match outcome {
-        Outcome::Updated => {
-            record(service, "allowed", None);
-            say(format!(
+    let operation = if journal.restart { "restart" } else { "update" };
+    let (exit, reason, message) = match outcome {
+        Outcome::Updated if journal.restart => (
+            0,
+            None,
+            format!("Restarted {} and verified access.", service.label()),
+        ),
+        Outcome::Updated => (
+            0,
+            None,
+            format!(
                 "Updated {} from version {previous} to {candidate}.",
                 service.label()
-            ));
-            0
-        }
-        Outcome::Unchanged(cause) => {
-            record(service, "failed", Some("not_replaced"));
-            say(format!(
-                "massrelay: {cause}. Version {previous} is still installed and serving."
-            ));
-            1
-        }
-        Outcome::RolledBack(cause) => {
-            record(service, "failed", Some("rolled_back"));
-            say(format!(
-                "massrelay: the update to version {candidate} failed: {cause}. Version \
-                 {previous} was restored and is running."
-            ));
-            1
-        }
-        Outcome::Stranded(what) => {
-            record(service, "failed", Some("recovery_needed"));
-            say(format!(
-                "massrelay: the update to version {candidate} failed: {what}."
-            ));
-            1
-        }
-    }
+            ),
+        ),
+        Outcome::Unchanged(cause) => (
+            1,
+            Some("not_replaced"),
+            format!("massrelay: the {operation} did not switch the service. {cause}"),
+        ),
+        Outcome::RolledBack(cause) => (
+            1,
+            Some("rolled_back"),
+            format!(
+                "massrelay: the {operation} failed: {cause}. Version {previous} was restored and is running."
+            ),
+        ),
+        Outcome::Stranded(what) => (
+            1,
+            Some("recovery_needed"),
+            format!("massrelay: the {operation} failed: {what}."),
+        ),
+    };
+    record(
+        service,
+        operation,
+        if exit == 0 { "allowed" } else { "failed" },
+        reason,
+    );
+    say(message);
+    exit
 }
 
 fn live(state_dir: &Path) -> Result<Arc<Live<crate::background_service::Managed>>> {
@@ -2117,26 +2212,81 @@ fn supports_live_handoff(version: &str) -> bool {
     })
 }
 
-async fn queue_update(state_dir: &Path) -> Result<()> {
+#[derive(Default, Serialize, Deserialize)]
+struct Queued {
+    active: Vec<String>,
+    force: bool,
+    restart: bool,
+    #[serde(default)]
+    stamp: Option<String>,
+    #[serde(default)]
+    id: Option<[u8; 32]>,
+}
+
+fn unresponsive_service(host: &dyn Host, program: &Path) -> Result<(u32, String)> {
+    let service = host.service();
+    let Manager::Running(pid) = service.state()? else {
+        bail!("the service manager cannot identify a running service");
+    };
+    check_program(program)?;
+    ensure!(
+        service.launches(program)? && service.runs_image(pid, program, &sha256_file(program)?),
+        "the running image could not be verified against the registered program. Nothing was changed"
+    );
+    let stamp = service.failed_candidate_identity(pid)?;
+    Ok((pid, stamp))
+}
+
+async fn queue_update(state_dir: &Path, force: bool, restart: bool) -> Result<()> {
+    if restart {
+        ensure!(
+            !crate::installer::install_pending(state_dir)? && Journal::load(state_dir)?.is_none(),
+            "finish pending maintenance before restarting the service. Run 'massrelay install' to recover an interrupted install or 'massrelay update' to recover an interrupted update"
+        );
+    }
     let host = live(state_dir)?;
     let program = std::env::current_exe().context("find the running MassRelay executable")?;
     // The requesting session may close the moment queueing succeeds. Capture
     // it here, before the worker downloads anything or waits for the hold.
-    let (registered, access) = if let Some(journal) = Journal::load(state_dir)? {
-        (journal.installed, Access::default())
+    let (registered, access, stamp) = if let Some(journal) = Journal::load(state_dir)? {
+        (journal.installed, Access::default(), None)
     } else {
-        let identity = identify(&state_dir.join(cli::DIR_NAME)).await
-            .context("identify the installed service; run 'massrelay install' to register it or 'massrelay start' if it is stopped")?;
-        ensure!(
-            host.service().state()? == Manager::Running(identity.pid),
-            "the runtime is not this profile's installed background service"
-        );
-        let program = identity
-            .executable
-            .context("the service did not name its executable")?;
-        (PathBuf::from(program), access_peers(state_dir).await?)
+        match identify(&state_dir.join(cli::DIR_NAME)).await {
+            Ok(identity) => {
+                ensure!(
+                    host.service().state()? == Manager::Running(identity.pid),
+                    "the runtime is not this profile's installed background service"
+                );
+                let image = identity.executable.context("the service did not name its executable")?;
+                let status = activity_status(state_dir).await?;
+                if !force {
+                    crate::access_confirmation::check_activity(
+                        if restart { "restart" } else { "update" }, &status,
+                    )?;
+                }
+                (PathBuf::from(image), route::peers(&status), None)
+            }
+            Err(error) if restart && force => {
+                let (_, stamp) = unresponsive_service(host.as_ref(), &program)
+                    .context(error.context("the service did not answer"))?;
+                say("The service could not report active sessions. Restarting it can disconnect them.");
+                (program.clone(), Access::default(), Some(stamp))
+            }
+            Err(error) if restart => return Err(error.context(
+                "could not check for active sessions. Rerun 'massrelay restart --force' if you accept the disconnection risk"
+            )),
+            Err(error) => return Err(error.context(
+                "identify the installed service; run 'massrelay install' to register it or 'massrelay start' if it is stopped"
+            )),
+        }
     };
-    let active = serde_json::to_string(&access.active)?;
+    let active = serde_json::to_string(&Queued {
+        active: access.active,
+        force,
+        restart,
+        stamp,
+        id: Some(crate::wire::random()?),
+    })?;
     let queued = blocking(move || {
         #[cfg(unix)]
         {
@@ -2153,15 +2303,44 @@ async fn queue_update(state_dir: &Path) -> Result<()> {
         host.service.queue_update(&program, &active)
     })
     .await??;
+    let operation = if restart { "Restart" } else { "Update" };
     #[cfg(windows)]
-    let queued = format!("Update queued. Update log     {queued}");
-    say(queued);
-    say("Active sessions and temporary exposures will end when the verified update switches.");
+    let queued = format!("Maintenance log     {queued}");
+    say(format!("{operation} queued. {queued}"));
+    if force {
+        say("Active sessions and temporary exposures will end if the worker switches the service.");
+    } else {
+        say(
+            "The worker will refuse the switch if a session starts before it is ready. Check the log for the result.",
+        );
+    }
     Ok(())
 }
 
 /// Queue an independent update worker before staging anything.
-pub async fn run(state_dir: &Path) -> Result<i32> {
+pub async fn restart(state_dir: &Path, force: bool) -> Result<i32> {
+    if !force {
+        crate::access_confirmation::check_profile(state_dir, "restart").await?;
+    }
+    let host = live(state_dir)?;
+    if host.service().state()? == Manager::Stopped {
+        let _maintenance = crate::installer::intent::lease(state_dir)?
+            .context("another maintenance operation is running for this profile")?;
+        ensure!(
+            !crate::installer::install_pending(state_dir)? && Journal::load(state_dir)?.is_none(),
+            "finish pending maintenance before restarting the service. Run 'massrelay install' to recover an interrupted install or 'massrelay update' to recover an interrupted update"
+        );
+        crate::background_service::control(state_dir, crate::ServiceAction::Start)?;
+        let host = host.clone();
+        blocking(move || await_service(host.as_ref(), Timing::default())).await??;
+        return Ok(0);
+    }
+    let state_dir = state_dir.canonicalize()?;
+    queue_update(&state_dir, force, true).await?;
+    Ok(0)
+}
+
+pub async fn run(state_dir: &Path, force: bool) -> Result<i32> {
     ensure!(
         cli::profile_exists(state_dir),
         "no device profile in {}; there is no service to update",
@@ -2174,7 +2353,7 @@ pub async fn run(state_dir: &Path) -> Result<i32> {
         return recovery::run(&state_dir).await;
     }
     if !in_worker(&state_dir)? {
-        queue_update(&state_dir).await?;
+        queue_update(&state_dir, force, false).await?;
         return Ok(0);
     }
     let _maintenance = crate::installer::intent::lease(&state_dir)?
@@ -2202,27 +2381,52 @@ pub async fn run(state_dir: &Path) -> Result<i32> {
         }
     }
 
-    // 1. The running service is the installed one, from the program its definition names.
-    ensure!(
-        profile.join(CONTROL.marker).try_exists()?,
-        "this profile's service is not running. Run 'massrelay start', then 'massrelay update'"
-    );
-    let mut witnesses = access_peers(&state_dir)
-        .await
-        .context("this profile's runtime does not answer; nothing was changed")?;
-    if let Some(active) = std::env::var_os(QUEUED_ACCESS) {
-        let active = active
-            .into_string()
-            .map_err(|_| anyhow!("invalid queued peer list"))?;
-        witnesses.retain_active(serde_json::from_str(&active)?);
+    // Read only the request supplied by the verified detached worker's scheduler.
+    let request: Queued = match std::env::var(QUEUED_ACCESS) {
+        Ok(value) => serde_json::from_str(&value).context("read the queued maintenance request")?,
+        Err(std::env::VarError::NotPresent) => Queued::default(),
+        Err(error) => return Err(error).context("read the queued maintenance request"),
+    };
+    #[cfg(target_os = "macos")]
+    if let Some(id) = request.id {
+        const RECEIPT: &str = "update-job-receipt.json";
+        ensure!(
+            crate::storage::load::<[u8; 32]>(&state_dir, RECEIPT).ok() != Some(id),
+            "this queued maintenance request was already used"
+        );
+        crate::storage::save_control_marker(&state_dir, RECEIPT, &id)?;
     }
-    let identity = identify(&profile).await.map_err(|_| {
-        anyhow!(
-            "the running service does not answer the authenticated update check. \
-             From a console or access route independent of MassRelay, stop and start it with the service manager, then run \
-             'massrelay update'"
+    let (identity, mut witnesses) = if let Some(expected) = &request.stamp {
+        let program = std::env::current_exe()?.canonicalize()?;
+        let (pid, stamp) = unresponsive_service(host.as_ref(), &program)?;
+        ensure!(
+            request.restart && request.force && *expected == stamp,
+            "the unresponsive service changed after restart was queued. Nothing was changed"
+        );
+        let endpoint = cli::check_profile_for_update(&state_dir).await?;
+        let version = program_version(&program)?;
+        (
+            Identity {
+                pid,
+                version,
+                endpoint,
+                held: false,
+                executable: Some(
+                    program
+                        .to_str()
+                        .context("the program path is not Unicode")?
+                        .into(),
+                ),
+            },
+            access_peers(&state_dir).await.unwrap_or_default(),
         )
-    })?;
+    } else {
+        let identity = identify(&profile)
+            .await
+            .context("the service did not answer the authenticated maintenance check")?;
+        (identity, access_peers(&state_dir).await?)
+    };
+    witnesses.retain_active(request.active);
     let service = host.service();
     service.controllable()?;
     service
@@ -2276,6 +2480,61 @@ pub async fn run(state_dir: &Path) -> Result<i32> {
             installed.display(),
             crate::visible(&on_disk)
         );
+        if request.restart {
+            let version =
+                Version::parse(&identity.version).context("read the installed release version")?;
+            let release = Release {
+                tag: format!("v{version}"),
+                version,
+            };
+            let digest = sha256_file(&installed)?;
+            let (program, dir, endpoint) = (
+                installed.clone(),
+                state_dir.clone(),
+                identity.endpoint.clone(),
+            );
+            let checked_digest = digest.clone();
+            blocking(move || {
+                preflight(
+                    &program,
+                    &checked_digest,
+                    &dir,
+                    &release,
+                    &endpoint,
+                    SELF_CHECK_TIMEOUT,
+                )
+            })
+            .await??;
+            staging.sweep();
+            let saved = keep_previous(&staging, &installed)?;
+            ensure!(
+                saved == digest,
+                "the installed program changed during restart preflight"
+            );
+            fs::copy(staging.previous(), staging.candidate())?;
+            sync_file(&staging.candidate())?;
+            sync_dir(&staging.dir)?;
+            let mut journal = Journal {
+                format: JOURNAL_FORMAT.into(),
+                phase: Phase::Armed,
+                installed: installed.clone(),
+                previous_version: identity.version.clone(),
+                previous_sha256: saved,
+                candidate_version: identity.version.clone(),
+                candidate_sha256: digest,
+                endpoint: identity.endpoint.clone(),
+                failed_candidate: None,
+                witnesses,
+                retired_pid: None,
+                force: request.force,
+                restart: true,
+                restart_stamp: request.stamp,
+            };
+            journal.record(&state_dir, Phase::Armed)?;
+            recovery::arm(host.as_ref(), &state_dir, &journal, identity.pid)
+                .context("arm independent recovery before restarting the service")?;
+            return Ok(Some(journal));
+        }
         let current = Version::parse(&identity.version).with_context(|| {
             format!(
                 "the running version {:?} is not a release; update it the way it was installed",
@@ -2339,6 +2598,9 @@ pub async fn run(state_dir: &Path) -> Result<i32> {
             failed_candidate: None,
             witnesses,
             retired_pid: None,
+            force: request.force,
+            restart: false,
+            restart_stamp: None,
         };
         journal.record(&state_dir, Phase::Armed)?;
         recovery::arm(host.as_ref(), &state_dir, &journal, identity.pid)

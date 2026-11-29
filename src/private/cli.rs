@@ -340,17 +340,9 @@ pub async fn execute(state_dir: &Path, command: Command) -> Result<i32> {
             reapprove,
             force,
         } => {
-            // A fresh approval ends the earlier pairing and its sessions.
-            if reapprove {
-                crate::access_confirmation::require(
-                    &format!(
-                        "Approving {peer} again ends the earlier pairing and its sessions on \
-                         this device, including this one if it is among them. Access returns \
-                         only once a new pairing completes."
-                    ),
-                    force,
-                )?;
-            }
+            let consequence = format!(
+                "Approving {peer} again ends its earlier pairing and sessions. Access returns after a new pairing."
+            );
             let (peer, suggested_alias) = approve_peer(&dir, &peer).await?;
             let alias = alias.unwrap_or(suggested_alias);
             let request = ControlRequest::Approve {
@@ -358,7 +350,12 @@ pub async fn execute(state_dir: &Path, command: Command) -> Result<i32> {
                 alias: alias.clone(),
                 reapprove,
             };
-            let ControlReply::Approved { key, fresh } = control(&dir, request).await? else {
+            let reply = if reapprove {
+                access_change(&dir, request, &consequence, force).await?
+            } else {
+                control(&dir, request).await?
+            };
+            let ControlReply::Approved { key, fresh } = reply else {
                 bail!("unexpected approval reply");
             };
             let note = if fresh { "" } else { " (unchanged)" };
@@ -384,32 +381,22 @@ pub async fn execute(state_dir: &Path, command: Command) -> Result<i32> {
             }
         }
         Command::Decline { peer, force } => {
-            crate::access_confirmation::require(
-                &format!(
-                    "Declining {peer} ends any pairing with it and its sessions on this \
-                     device, including this one if it is among them. Getting back in then needs \
-                     another way into this device."
-                ),
-                force,
-            )?;
+            let consequence = format!(
+                "Declining {peer} ends its pairing and sessions on this device. Getting back in may need another route."
+            );
             let peer = peer_key(&dir, &peer).await?;
-            control(&dir, ControlRequest::Decline { peer }).await?;
+            access_change(&dir, ControlRequest::Decline { peer }, &consequence, force).await?;
             println!("Declined locally.");
         }
         Command::Revoke { peer, force } => {
-            crate::access_confirmation::require(
-                &format!(
-                    "Revoking {peer} ends its sessions on this device now, including this one \
-                     if it is among them, and removes it from the network. It cannot return \
-                     without joining again."
-                ),
-                force,
-            )?;
+            let consequence = format!(
+                "Revoking {peer} ends its sessions on this device and removes it from the network. It must join again to return."
+            );
             let peer = peer_key(&dir, &peer).await?;
             let ControlReply::CutOff {
                 pairing_error,
                 removal_error,
-            } = control(&dir, ControlRequest::Revoke { peer }).await?
+            } = access_change(&dir, ControlRequest::Revoke { peer }, &consequence, force).await?
             else {
                 bail!("unexpected cutoff reply");
             };
@@ -422,7 +409,7 @@ pub async fn execute(state_dir: &Path, command: Command) -> Result<i32> {
                 Some(e) => eprintln!("massrelay: the network removal was not staged: {e}"),
             }
         }
-        Command::Enable { service, peer } => change(&dir, service, peer, true).await?,
+        Command::Enable { service, peer } => change(&dir, service, peer, None).await?,
         Command::Disable {
             service,
             peer,
@@ -435,14 +422,10 @@ pub async fn execute(state_dir: &Path, command: Command) -> Result<i32> {
                      its own grant"
                 ),
             };
-            crate::access_confirmation::require(
-                &format!(
-                    "{withdrawn}, including this session if it depends on that access. Getting \
-                     it back may need another way into this device."
-                ),
-                force,
-            )?;
-            change(&dir, service, peer, false).await?;
+            let consequence = format!(
+                "{withdrawn}, including this session if it depends on that access. Getting it back may need another way into this device."
+            );
+            change(&dir, service, peer, Some((&consequence, force))).await?;
         }
         Command::List { full } => list(&dir, full).await?,
         Command::Expose {
@@ -1292,6 +1275,39 @@ async fn control(dir: &Path, request: ControlRequest) -> Result<ControlReply> {
     runtime::command(dir, request).await
 }
 
+async fn access_change(
+    dir: &Path,
+    request: ControlRequest,
+    consequence: &str,
+    force: bool,
+) -> Result<ControlReply> {
+    if force {
+        crate::access_confirmation::require(consequence, true)?;
+        return control(dir, request).await;
+    }
+    load(dir)?;
+    let check = ControlRequest::IfIdle {
+        request: Box::new(request.clone()),
+        check_only: true,
+    };
+    match runtime::request(dir, check).await.context(
+        "could not check active sessions on the running service. Update it first, or rerun with --force to accept the disconnection risk"
+    )?.1 {
+        ControlReply::Done => {}
+        ControlReply::Error(error) => bail!("{error}"),
+        _ => bail!("unexpected reply to the active-session check"),
+    }
+    crate::access_confirmation::require(consequence, false)?;
+    control(
+        dir,
+        ControlRequest::IfIdle {
+            request: Box::new(request),
+            check_only: false,
+        },
+    )
+    .await
+}
+
 async fn rename_self(dir: &Path, name: String) -> Result<()> {
     load(dir)?;
     check_device_name(&name).map_err(anyhow::Error::msg)?;
@@ -1813,7 +1829,13 @@ async fn list(dir: &Path, full: bool) -> Result<()> {
     Ok(())
 }
 
-async fn change(dir: &Path, service: Service, peer: Option<String>, enable: bool) -> Result<()> {
+async fn change(
+    dir: &Path,
+    service: Service,
+    peer: Option<String>,
+    consent: Option<(&str, bool)>,
+) -> Result<()> {
+    let enable = consent.is_none();
     let action = if enable { "Enabled" } else { "Disabled" };
     let request = match (&peer, enable) {
         (Some(p), true) => ControlRequest::Enable {
@@ -1826,7 +1848,11 @@ async fn change(dir: &Path, service: Service, peer: Option<String>, enable: bool
         },
         (None, enabled) => ControlRequest::SetDefault { service, enabled },
     };
-    let ControlReply::Changed(changed) = control(dir, request).await? else {
+    let reply = match consent {
+        Some((consequence, force)) => access_change(dir, request, consequence, force).await?,
+        None => control(dir, request).await?,
+    };
+    let ControlReply::Changed(changed) = reply else {
         bail!("unexpected reply");
     };
     let note = if changed { "" } else { " (unchanged)" };

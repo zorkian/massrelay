@@ -253,6 +253,11 @@ pub enum ControlRequest {
         peer: String,
         service: Service,
     },
+    /// Request the runtime verify that a deliberate access change ends no live sessions.
+    IfIdle {
+        request: Box<ControlRequest>,
+        check_only: bool,
+    },
     ClearExclusion {
         peer: String,
         service: Service,
@@ -318,6 +323,8 @@ pub enum UpdateRequest {
     Hold,
     /// Close admission now, ending live sessions only if the updater commits.
     HoldForce,
+    /// Reserve an idle runtime until this local control connection closes.
+    ProtectIdle,
     /// The second step on a `Hold` connection: retire the runtime that granted the hold.
     Commit,
 }
@@ -444,6 +451,9 @@ pub struct StatusView {
     /// Established service connections (running owner only).
     #[serde(default)]
     pub connections: Vec<audit::ConnectionView>,
+    /// Admission registry counts as used by the maintenance hold.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activity: Option<pairing::Activity>,
     pub peers: Vec<PeerView>,
     /// Services enabled by default for every paired peer.
     pub defaults: Vec<Service>,
@@ -549,6 +559,7 @@ fn view(
         .collect();
     let exclusions = st.exclusions.iter().map(|(k, s)| (hex(k), *s)).collect();
     StatusView {
+        activity: None,
         endpoint: hex(&members.endpoint),
         version: Some(env!("CARGO_PKG_VERSION").into()),
         running,
@@ -1158,9 +1169,9 @@ async fn serve_control<M: Mailbox + Send + Sync + 'static>(
             let host = host.then(|| identity(&shared)).flatten();
             wire::send(&mut socket, ControlReply::SshTunnel(host)).await
         }
-        ControlRequest::Update(request @ (UpdateRequest::Hold | UpdateRequest::HoldForce)) => {
-            hold_admission(&shared, socket, matches!(request, UpdateRequest::HoldForce)).await
-        }
+        ControlRequest::Update(
+            request @ (UpdateRequest::Hold | UpdateRequest::HoldForce | UpdateRequest::ProtectIdle),
+        ) => hold_admission(&shared, socket, request).await,
         ControlRequest::Witness { peers } => {
             let outcome = witness_peers(&shared, socket, &peers).await;
             match &outcome {
@@ -1178,7 +1189,13 @@ async fn serve_control<M: Mailbox + Send + Sync + 'static>(
         request => {
             let changes = !matches!(
                 request,
-                ControlRequest::Status | ControlRequest::Peers | ControlRequest::Invite
+                ControlRequest::Status
+                    | ControlRequest::Peers
+                    | ControlRequest::Invite
+                    | ControlRequest::IfIdle {
+                        check_only: true,
+                        ..
+                    }
             );
             // Local store and MLS work only; no mailbox wait.
             let shared2 = shared.clone();
@@ -1217,6 +1234,50 @@ fn manage<M: Mailbox + Send + Sync + 'static>(
         }
         let st = node.pairing_state().map_err(err)?;
         let peer = |s: &str| st.resolve_selector(s);
+        use pairing::Ending;
+        let (request, idle) = match request {
+            ControlRequest::IfIdle {
+                request,
+                check_only,
+            } => {
+                let (command, ending) = match request.as_ref() {
+                    ControlRequest::Approve {
+                        peer: p,
+                        reapprove: true,
+                        ..
+                    } => ("approve --reapprove", Ending::Peer(peer(p)?, String::new())),
+                    ControlRequest::Decline { peer: p } => {
+                        ("decline", Ending::Peer(peer(p)?, String::new()))
+                    }
+                    ControlRequest::Revoke { peer: p } => {
+                        ("revoke", Ending::Peer(peer(p)?, String::new()))
+                    }
+                    ControlRequest::Disable { peer: p, service } => (
+                        "disable",
+                        Ending::PeerService(peer(p)?, *service, String::new()),
+                    ),
+                    ControlRequest::SetDefault {
+                        enabled: false,
+                        service,
+                    } => ("disable", Ending::Default(*service, String::new())),
+                    _ => return Err("this control operation cannot be guarded".into()),
+                };
+                let idle = node.peers().require_idle(command);
+                if check_only {
+                    idle.check_idle(&ending).map_err(|error| match error {
+                        PairError::Local(message) => message,
+                        error => err(error),
+                    })?;
+                    return Ok(ControlReply::Done);
+                }
+                (*request, Some(idle))
+            }
+            request => (request, None),
+        };
+        let change_error = |error| match error {
+            PairError::Local(message) => message,
+            error => err(error),
+        };
         Ok(match request {
             ControlRequest::Status | ControlRequest::Peers => {
                 let members = node.member_view().map_err(err)?;
@@ -1230,6 +1291,7 @@ fn manage<M: Mailbox + Send + Sync + 'static>(
                     &node.version_observations(),
                 );
                 v.connections = node.log().connections();
+                v.activity = Some(node.activity());
                 v.exposures = node
                     .exposures()
                     .into_iter()
@@ -1257,18 +1319,32 @@ fn manage<M: Mailbox + Send + Sync + 'static>(
                 reapprove,
             } => {
                 let key = peer(&p)?;
-                let a = node.approve(&alias, &key, reapprove).map_err(err)?;
+                let a = match idle {
+                    Some(peers) => peers.approve(&alias, &key, reapprove),
+                    None => node.approve(&alias, &key, reapprove),
+                }
+                .map_err(change_error)?;
                 ControlReply::Approved {
                     key: hex(&key),
                     fresh: a.fresh,
                 }
             }
             ControlRequest::Decline { peer: p } => {
-                node.decline(&peer(&p)?).map_err(err)?;
+                let key = peer(&p)?;
+                match idle {
+                    Some(peers) => peers.decline(&key),
+                    None => node.decline(&key),
+                }
+                .map_err(change_error)?;
                 ControlReply::Done
             }
             ControlRequest::Revoke { peer: p } => {
-                let c = node.cutoff(&peer(&p)?).map_err(err)?;
+                let key = peer(&p)?;
+                let c = match idle {
+                    Some(peers) => peers.cutoff(&key),
+                    None => node.cutoff(&key),
+                }
+                .map_err(change_error)?;
                 ControlReply::CutOff {
                     pairing_error: c.pairing_saved.err(),
                     removal_error: c.removal.err(),
@@ -1278,11 +1354,22 @@ fn manage<M: Mailbox + Send + Sync + 'static>(
                 ControlReply::Changed(node.grant(&peer(&p)?, service).map_err(err)?)
             }
             ControlRequest::Disable { peer: p, service } => {
-                ControlReply::Changed(node.revoke_grant(&peer(&p)?, service).map_err(err)?)
+                let key = peer(&p)?;
+                ControlReply::Changed(
+                    match idle {
+                        Some(peers) => peers.revoke_grant(&key, service),
+                        None => node.revoke_grant(&key, service),
+                    }
+                    .map_err(change_error)?,
+                )
             }
-            ControlRequest::SetDefault { service, enabled } => {
-                ControlReply::Changed(node.set_default(service, enabled).map_err(err)?)
-            }
+            ControlRequest::SetDefault { service, enabled } => ControlReply::Changed(
+                match idle {
+                    Some(peers) => peers.set_default(service, enabled),
+                    None => node.set_default(service, enabled),
+                }
+                .map_err(change_error)?,
+            ),
             ControlRequest::Exclude { peer: p, service } => {
                 ControlReply::Changed(node.exclude(&peer(&p)?, service).map_err(err)?)
             }
@@ -1297,6 +1384,7 @@ fn manage<M: Mailbox + Send + Sync + 'static>(
             | ControlRequest::Expose { .. }
             | ControlRequest::Update(_)
             | ControlRequest::SshTunnel { .. }
+            | ControlRequest::IfIdle { .. }
             | ControlRequest::Witness { .. } => {
                 return Err("not a management command".into());
             }
@@ -1313,14 +1401,15 @@ fn manage<M: Mailbox + Send + Sync + 'static>(
 async fn hold_admission<M: Mailbox + Send + Sync + 'static>(
     shared: &Shared<M>,
     mut socket: TcpStream,
-    force: bool,
+    request: UpdateRequest,
 ) -> Result<()> {
+    let force = matches!(request, UpdateRequest::HoldForce);
     let log = shared.node.log();
     let record = |operation, outcome, reason| log.control(operation, outcome, None, None, reason);
-    let operation = if force {
-        "update_hold_force"
-    } else {
-        "update_hold"
+    let operation = match request {
+        UpdateRequest::ProtectIdle => "maintenance_idle",
+        UpdateRequest::HoldForce => "update_hold_force",
+        _ => "update_hold",
     };
     let hold = match shared.node.hold_admission(force) {
         Ok(hold) => hold,
@@ -1342,6 +1431,15 @@ async fn hold_admission<M: Mailbox + Send + Sync + 'static>(
         lease_secs: shared.hold_lease.as_secs(),
         identity,
     };
+    if request == UpdateRequest::ProtectIdle {
+        wire::send(&mut socket, ControlReply::Update(held)).await?;
+        let mut byte = [0];
+        tokio::select! {
+            _ = hold.retired() => {}
+            _ = socket.read(&mut byte) => {}
+        }
+        return Ok(());
+    }
     // The only thing the updater may say next is `Commit`. Anything else, its end or an
     // error releases the hold.
     let commit = async {

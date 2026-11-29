@@ -776,6 +776,22 @@ impl crate::update::Service for Managed {
         Path::new(&self.dir).join(EVENT_LOG)
     }
 
+    fn runs_image(&self, pid: u32, program: &Path, sha256: &str) -> bool {
+        let verified = (|| {
+            use windows_sys::Win32::System::Threading::PROCESS_QUERY_LIMITED_INFORMATION;
+            let process = recovery::Process::open(pid, PROCESS_QUERY_LIMITED_INFORMATION)?
+                .context("the service process exited")?;
+            let image = PathBuf::from(process.image()?).canonicalize()?;
+            ensure!(
+                image == program.canonicalize()?,
+                "the service image path changed"
+            );
+            let file = std::fs::File::open(image)?;
+            crate::update::sha256_reader(file)
+        })();
+        verified.is_ok_and(|digest| digest == sha256)
+    }
+
     fn launches(&self, program: &Path) -> Result<bool> {
         let program = program
             .canonicalize()
@@ -2201,7 +2217,10 @@ mod service_fixture {
                 "keeping the service changed it"
             );
 
-            let replacing = format!("Remove-Item Env:{}\r{install}\r", crate::private::HOST_ENV);
+            let replacing = format!(
+                "Remove-Item Env:{}\r{install} --force\r",
+                crate::private::HOST_ENV
+            );
             writer.write_all(replacing.as_bytes()).await?;
             shown(&mut reader, &mut output, "Proceed?[y/N]", true).await?;
             writer.write_all(b"y\r").await?;

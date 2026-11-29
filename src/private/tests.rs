@@ -3253,6 +3253,13 @@ mod pairing {
         let session = pb.open(&ab, tcp(9001)).unwrap();
         let exposure = pb.expose(&alice.ep, tcp(9002), None).unwrap();
 
+        let guarded = Peers::new(&bob.dev, &ob).unwrap().require_idle("disable");
+        assert!(guarded.revoke_grant(&alice.ep, tcp(9001)).is_err());
+        assert!(guarded.revoke_grant(&alice.ep, tcp(9002)).is_err());
+        assert!(guarded.revoke_grant(&alice.ep, tcp(9003)).is_ok());
+        assert!(session.status().is_ok());
+        assert!(exposure.cancelled().is_none());
+
         let hold = ob.hold_admission(true).ok().unwrap();
         assert!(ob.hold_admission(true).err().unwrap().held);
         assert!(session.status().is_ok());
@@ -6973,11 +6980,16 @@ mod runtime {
     async fn hold_when_idle(
         m: &Member,
     ) -> (tokio::net::TcpStream, crate::private::runtime::Identity) {
+        reserve_when_idle(m, UpdateRequest::Hold).await
+    }
+
+    async fn reserve_when_idle(
+        m: &Member,
+        request: UpdateRequest,
+    ) -> (tokio::net::TcpStream, crate::private::runtime::Identity) {
         let held = async {
             loop {
-                let (socket, reply) = rt::request(&m.path, update(UpdateRequest::Hold))
-                    .await
-                    .unwrap();
+                let (socket, reply) = rt::request(&m.path, update(request)).await.unwrap();
                 if let ControlReply::Update(UpdateReply::Held { identity, .. }) = reply {
                     return (socket, identity);
                 }
@@ -6985,6 +6997,33 @@ mod runtime {
             }
         };
         tokio::time::timeout(T, held).await.unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "opens loopback UDP/TCP sockets and a native PTY"]
+    async fn an_idle_reservation_refuses_live_shells_and_releases_on_close() {
+        let n = net();
+        let book = Book::default();
+        let (alice, bob, ra, rb) = shell_pair(&n, &book, rt::HOLD_LEASE).await;
+        let (mut shell, reply, life) = shell_to(&alice, "bob").await;
+        assert_eq!(reply, ControlReply::Shell);
+        assert!(matches!(
+            cmd(&bob, update(UpdateRequest::ProtectIdle)).await,
+            ControlReply::Update(UpdateReply::Busy { connections: 1, .. })
+        ));
+        assert_eq!(finish_shell(&mut shell, b"\x01exit 3\r").await.0, 3);
+        drop((shell, life));
+
+        let (guard, _) = reserve_when_idle(&bob, UpdateRequest::ProtectIdle).await;
+        let (_, reply, _) = shell_to(&alice, "bob").await;
+        assert!(matches!(reply, ControlReply::Error(_)), "{reply:?}");
+        assert_eq!(rb.live_sessions(), 0);
+        drop(guard);
+
+        let mut shell = shell_when_admitted(&alice, "bob").await;
+        assert_eq!(finish_shell(&mut shell, b"\x01exit 0\r").await.0, 0);
+        assert!(ra.stop().await.owner_released);
+        assert!(rb.stop().await.owner_released);
     }
 
     /// The second step on a hold's connection: the reply, or `None` if the connection is gone.
@@ -7250,9 +7289,9 @@ mod runtime {
             Ok(identity)
         }
 
-        fn hold(&self) -> anyhow::Result<Held> {
+        fn hold(&self, force: bool) -> anyhow::Result<Held> {
             let program = self.0.program.lock().unwrap().clone();
-            Ok(match live_hold(&self.0.handle, &self.0.path)? {
+            Ok(match live_hold(&self.0.handle, &self.0.path, force)? {
                 Held::Yes(hold) => {
                     let mut identity = hold.identity().clone();
                     identity.executable = program.to_str().map(str::to_owned);
@@ -7314,8 +7353,13 @@ mod runtime {
         });
         service.serve(rb);
         let version = env!("CARGO_PKG_VERSION");
-        let switch = |old: &'static str, new: &'static str, promised: &'static str| {
+        let switch = |old: &'static str, new: &'static str, promised: &'static str, force: bool| {
             let prepared = prepare(old, new, version, promised, &key(&bob));
+            let prepared = if force {
+                prepared
+            } else {
+                prepared.without_force()
+            };
             let installed = prepared.installed.clone();
             *service.program.lock().unwrap() = installed.clone();
             let host = Installed(service.clone());
@@ -7346,7 +7390,13 @@ mod runtime {
                 .live_sessions()
                 > 0
         );
-        let (task, installed) = switch("old program", "new program", version);
+        let (plain, installed) = switch("old program", "new program", version, false);
+        let (outcome, _plain_root) = tokio::time::timeout(T, plain).await.unwrap().unwrap();
+        assert!(matches!(outcome, Outcome::Unchanged(reason) if reason.contains("--force")));
+        assert_eq!(std::fs::read(&installed).unwrap(), b"old program");
+        assert!(service.ended.lock().unwrap().is_empty());
+
+        let (task, installed) = switch("old program", "new program", version, true);
         let (outcome, _root) = tokio::time::timeout(T, task).await.unwrap().unwrap();
         assert_eq!(outcome, Outcome::Updated);
         assert_eq!(std::fs::read(&installed).unwrap(), b"new program");
@@ -7365,7 +7415,7 @@ mod runtime {
         // A program that is not the promised version: the previous bytes go back. This
         // fixture's runtime reports the same version whatever its "program" file says, so
         // what takes over reads as the previous version serving again.
-        let (task, installed) = switch("new program", "wrong program", "999.0.0");
+        let (task, installed) = switch("new program", "wrong program", "999.0.0", true);
         let (outcome, _root) = tokio::time::timeout(T, task).await.unwrap().unwrap();
         assert!(
             matches!(
@@ -7420,8 +7470,8 @@ mod runtime {
             self.0.identify()
         }
 
-        fn hold(&self) -> anyhow::Result<Held> {
-            self.0.hold()
+        fn hold(&self, force: bool) -> anyhow::Result<Held> {
+            self.0.hold(force)
         }
 
         fn released(&self) -> bool {

@@ -653,7 +653,7 @@ pub fn plan_uninstall(dir: &Path) -> Result<UninstallPlan> {
         .context("resolve the device state directory")?;
     let job = Job::for_profile(&dir)?;
     let (found, text) = manage(&dir, &job, |removal| {
-        let found = removal.inspect()?;
+        let found = removal.inspect_for_removal(false)?;
         let text = removal.describe(&found);
         Ok((found, text))
     })?;
@@ -772,6 +772,10 @@ impl Removal<'_> {
     /// Establish that everything to be unloaded or removed is this profile's, and that doing
     /// so is safe now. Changes nothing.
     fn inspect(&self) -> Result<Found> {
+        self.inspect_for_removal(true)
+    }
+
+    fn inspect_for_removal(&self, enforce_origin: bool) -> Result<Found> {
         let plist = plist_file(&self.job.plist)?;
         if plist.is_some() {
             self.check_plist()?;
@@ -808,7 +812,7 @@ impl Removal<'_> {
                          service; nothing was changed. Inspect it with 'launchctl print {target}'"
                     )
                 })?;
-            if let Some(pid) = job_pid(&printed) {
+            if enforce_origin && let Some(pid) = job_pid(&printed) {
                 let processes = (self.run)("/bin/ps", &["-A", "-o", "pid=,ppid="])
                     .context("find what started this command")?;
                 ensure!(processes.success, "find what started this command failed");
@@ -1040,6 +1044,18 @@ impl Managed {
 
     pub(crate) fn verify_update_worker(&self) -> Result<()> {
         self.verify_worker(&self.update_label(), "update")
+    }
+
+    pub(crate) fn queue_uninstall(&self, program: &Path, approval: &str) -> Result<String> {
+        update_job::OneShot {
+            domain: &self.domain,
+            label: install_label(&self.job.label),
+            command: update_job::Command::Uninstall { approval },
+            program,
+            dir: &self.dir,
+            log: &self.job.install_log,
+        }
+        .queue(&|args| bounded(Command::new("/bin/launchctl").args(args)))
     }
 
     /// Require this process to be the job `InstallPlan::queue` loads, which no session
@@ -1413,6 +1429,37 @@ impl crate::update::Service for Managed {
 
     fn events(&self) -> PathBuf {
         self.job.events.clone()
+    }
+
+    fn runs_image(&self, pid: u32, program: &Path, sha256: &str) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        let check = || -> Result<bool> {
+            let file = fs::File::open(program)?;
+            let metadata = file.metadata()?;
+            // lsof reports the mapped text inode, including images replaced on disk.
+            let pid = pid.to_string();
+            let output = tool("/usr/sbin/lsof", &["-a", "-p", &pid, "-d", "txt", "-FfDi"])?;
+            if !output.success {
+                return Ok(false);
+            }
+            let maps_image = output.stdout.split("\nftxt\n").skip(1).any(|record| {
+                let fields = record
+                    .lines()
+                    .take_while(|line| !line.starts_with(['f', 'p']));
+                let mut device = None;
+                let mut inode = None;
+                for field in fields {
+                    if let Some(dev) = field.strip_prefix("D0x") {
+                        device = u64::from_str_radix(dev, 16).ok();
+                    } else if let Some(ino) = field.strip_prefix('i') {
+                        inode = ino.parse::<u64>().ok();
+                    }
+                }
+                device == Some(metadata.dev()) && inode == Some(metadata.ino())
+            });
+            Ok(maps_image && crate::update::sha256_reader(file)? == sha256)
+        };
+        check().unwrap_or(false)
     }
 
     fn launches(&self, program: &Path) -> Result<bool> {

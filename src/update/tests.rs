@@ -340,11 +340,18 @@ impl Host for Fake {
         Ok(self.identity(&process))
     }
 
-    fn hold(&self) -> Result<Held> {
+    fn hold(&self, force: bool) -> Result<Held> {
         let mut state = self.state.lock().unwrap();
         let process = state.running.clone().context("nothing answers")?;
         ensure!(process.answers, "nothing answers");
         ensure!(!process.held, "another hold is in force");
+        if !force && process.sessions != 0 {
+            return Ok(Held::Busy {
+                connections: process.sessions,
+                exposures: 0,
+                held: false,
+            });
+        }
         state.holds += 1;
         state.running.as_mut().unwrap().held = true;
         let identity = self.identity(&process);
@@ -479,6 +486,9 @@ pub(crate) fn prepare(
         failed_candidate: None,
         witnesses: Access::default(),
         retired_pid: None,
+        force: true,
+        restart: false,
+        restart_stamp: None,
     };
     journal.record(&state_dir, Phase::Armed).unwrap();
     Prepared {
@@ -487,6 +497,13 @@ pub(crate) fn prepare(
         installed,
         staging,
         journal,
+    }
+}
+
+impl Prepared {
+    pub(crate) fn without_force(mut self) -> Self {
+        self.journal.force = false;
+        self
     }
 }
 
@@ -528,6 +545,32 @@ fn update(
     } = prepared;
     let outcome = transact(host, &state_dir, staging, journal, FAST, interrupt);
     (outcome, root)
+}
+
+#[test]
+fn plain_update_switches_an_idle_service_and_refuses_activity_at_commit() {
+    for previous in ["0.6.0", "0.7.0"] {
+        let prepared = prepare(previous, "0.7.1", previous, "0.7.1", "device").without_force();
+        let host = fake(&prepared);
+        host.state
+            .lock()
+            .unwrap()
+            .running
+            .as_mut()
+            .unwrap()
+            .sessions = 1;
+        let installed = prepared.installed.clone();
+        let (outcome, root) = update(&host, prepared, &Patient);
+        assert!(matches!(outcome, Outcome::Unchanged(message) if message.contains("--force")));
+        assert_eq!(fs::read_to_string(installed).unwrap(), previous);
+        assert!(host.state.lock().unwrap().retired.is_empty());
+        assert_eq!(kept(root.path()), (false, false));
+
+        let prepared = prepare(previous, "0.7.1", previous, "0.7.1", "device").without_force();
+        let host = fake(&prepared);
+        assert_eq!(update(&host, prepared, &Patient).0, Outcome::Updated);
+        assert_eq!(host.state.lock().unwrap().retired.len(), 1);
+    }
 }
 
 /// Whether the journal or either recovery image remains.
@@ -1402,8 +1445,8 @@ impl Host for Stuck<'_> {
         self.0.identify()
     }
 
-    fn hold(&self) -> Result<Held> {
-        self.0.hold()
+    fn hold(&self, force: bool) -> Result<Held> {
+        self.0.hold(force)
     }
 
     fn released(&self) -> bool {
@@ -2053,6 +2096,9 @@ mod systemd {
             failed_candidate: None,
             witnesses: Access::default(),
             retired_pid: None,
+            force: true,
+            restart: false,
+            restart_stamp: None,
         };
         journal.record(state_dir, Phase::Armed).unwrap();
         (staging, journal)
@@ -2228,7 +2274,7 @@ mod systemd {
         let third = serving(host.clone()).await;
         assert_ne!(third.pid, second.pid);
         assert_eq!(third.endpoint, first.endpoint);
-        assert!(profile.join(CONTROL.marker).exists());
+        assert!(profile.join(runtime::CONTROL.marker).exists());
         assert!(Journal::load(&state_dir).unwrap().is_none());
         let stage = program.parent().unwrap().join(STAGING);
         assert!(!stage.join("candidate").exists() && !stage.join("previous").exists());

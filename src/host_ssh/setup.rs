@@ -905,11 +905,16 @@ impl InstallPlan {
 
     /// Make the changes shown. Fails, leaving things as they were, if what was shown no
     /// longer holds.
+    #[cfg(all(test, unix))]
     pub(crate) fn apply(self) -> Result<()> {
-        self.perform().map_err(refused)
+        self.apply_with_force(true)
     }
 
-    fn perform(self) -> Result<()> {
+    pub(crate) fn apply_with_force(self, force: bool) -> Result<()> {
+        self.perform(force).map_err(refused)
+    }
+
+    fn perform(self, _force: bool) -> Result<()> {
         let system = self.system.as_ref();
         let profile = &self.profile;
         // Before either lock: a password may be typed here.
@@ -932,6 +937,10 @@ impl InstallPlan {
         }
 
         let mut record = Record::load(profile, system.user())?;
+        #[cfg(windows)]
+        if !_force && (install.change.is_some() || record.reload_pending) {
+            crate::remote_safety::require_idle_sshd("install")?;
+        }
         let created = {
             let _keys = lock(profile, AUTHORIZED_KEYS_LOCK)?;
             owned::make_key_file(profile, &mut record)?
@@ -1563,16 +1572,33 @@ impl UninstallPlan {
     }
 
     /// Remove what was shown. Safe to run again after any failure.
+    #[cfg(all(test, unix))]
     pub(crate) fn apply(self) -> Result<()> {
+        self.apply_with_force(true)
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn may_restart(&self) -> bool {
+        self.0.as_ref().is_some_and(|removal| {
+            removal.usable
+                && (removal.owed
+                    || match &removal.planned {
+                        PlannedRemoval::Known(shown) => shown.change.is_some(),
+                        PlannedRemoval::Deferred(_) => true,
+                    })
+        })
+    }
+
+    pub(crate) fn apply_with_force(self, force: bool) -> Result<()> {
         match self.0 {
-            Some(removal) => removal.perform().map_err(refused),
+            Some(removal) => removal.perform(force).map_err(refused),
             None => Ok(()),
         }
     }
 }
 
 impl ProfileRemoval {
-    fn perform(self) -> Result<()> {
+    fn perform(self, _force: bool) -> Result<()> {
         let system = self.system.as_ref();
         let profile = &self.profile;
         let config = system.config().display();
@@ -1640,6 +1666,10 @@ impl ProfileRemoval {
                             listener(system, &files).map(|(port, _, key)| (port, key))
                         })
                         .transpose()?;
+                    #[cfg(windows)]
+                    if !_force && reload.is_some() {
+                        crate::remote_safety::require_idle_sshd("uninstall")?;
+                    }
                     let owed = record.reload_pending;
                     record.reload_pending = true;
                     record.save(profile)?;
@@ -1660,6 +1690,10 @@ impl ProfileRemoval {
                 }
             }
         } else if record.reload_pending {
+            #[cfg(windows)]
+            if !_force && rights {
+                crate::remote_safety::require_idle_sshd("uninstall")?;
+            }
             match &usable {
                 Err(why) => now.left.push(format!(
                     "a running SSH server may not have read an earlier change, and there is no \

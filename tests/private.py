@@ -376,6 +376,8 @@ def _exercise(binary, root, processes):
                 shown = type_line(master, line, b"Proceed? [y/N] ")
                 shown += type_line(master, answer, b"STATUS_1\r\n")
             assert b"Nothing was changed" in shown, (command, shown)
+            if answer is None and "backup" not in command:
+                assert b"--force" in shown, (command, shown)
 
         type_line(master, "unset MASSRELAY_SHELL_HOST" + status_line, b"STATUS_0\r\n")
         granted, paired = cli("a", "list").stdout, peers("a")
@@ -387,19 +389,23 @@ def _exercise(binary, root, processes):
         removals = [
             args("a", *command) for command in [
                 ("stop",), ("decline", "bob"), ("revoke", "bob"),
-                ("disable", "shell", "bob"), ("disable", "shell"),
+                ("disable", "shell", "bob"),
                 ("approve", "bob", "--reapprove"),
             ]
-        ] + [args("relay", "relay-store", "backup", "--final", "--to", str(denied_backup))]
+        ]
         for command in removals:
             declined(command, redirect=" </dev/null")
-            declined(command, answer="n")
+            declined(command)
+        # Bob has an explicit grant, so removing the default would leave this shell up.
+        declined(args("a", "disable", "shell"), answer="n")
+        backup = args("relay", "relay-store", "backup", "--final", "--to", str(denied_backup))
+        declined(backup, redirect=" </dev/null")
+        declined(backup, answer="n")
         assert (cli("a", "list").stdout, peers("a")) == (granted, paired)
         assert not denied_backup.exists()
         type_line(master, "printf '%s%s\\n' ACCESS_ STILL_WORKS", b"ACCESS_STILL_WORKS\r\n")
-        # An accepted removal ends the very session that asked for it.
-        type_line(master, shlex.join(args("a", "disable", "shell", "bob")), b"Proceed? [y/N] ")
-        os.write(master, b"y\r")
+        # Only --force authorizes ending the active session.
+        os.write(master, shlex.join(args("a", "disable", "shell", "bob", "--force")).encode() + b"\r")
         session_ends(guarded, master)
     finally:
         stop(guarded)

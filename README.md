@@ -95,11 +95,11 @@ On Linux and macOS, shells run with the MassRelay account's usual permissions. O
 
 ## Keep MassRelay running
 
-After creating or joining a network, stop any foreground `massrelay run` and run `massrelay install` to start a background service and set up SSH. Use `massrelay start` and `massrelay stop` to manage it. `massrelay restart` refuses before stopping the service because MassRelay cannot guarantee it will come back. If you have another way in, use stop followed by start. Linux uses a systemd user unit. macOS uses a LaunchAgent in your login session.
+After creating or joining a network, stop any foreground `massrelay run` and run `massrelay install` to start a background service and set up SSH. Use `massrelay start` and `massrelay stop` to manage it. `massrelay restart` uses a background worker to restart the registered program, verify that it answers, and recover from a failed startup. Linux uses a systemd user unit. macOS uses a LaunchAgent in your login session.
 
-Commands that deliberately remove access explain the consequence and require confirmation. Use `--force` with `stop` to confirm it explicitly in a script. Only do this when you can reach the machine without the service.
+Commands that would disconnect active sessions refuse and tell you to rerun with `--force`. This includes `update`, `restart`, `stop`, `uninstall`, and installs that would restart the service. The force flag authorizes the disconnection. The detached worker still verifies recovery for updates, restarts, and service replacements. Stopping or uninstalling deliberately removes this route into the machine. Arrange another route before using either command if you need to reconnect.
 
-Run `massrelay install` from a local terminal, SSH, or a MassRelay shell. A matching service keeps running. When the service needs to restart, the command hands off to a background worker. The command prints the plan before acting and gives the log location when work is queued. If your session ends during the switch, reconnect from a paired device to check the result.
+Run `massrelay install` from a local terminal, SSH, or a MassRelay shell. A matching service keeps running. When the service needs to restart, the command hands off to a background worker. On Windows it also checks for SSH logins that an OpenSSH restart could disconnect. Use `--force` to authorize a disconnection and `--yes` to accept the install plan without a prompt. The command prints the plan before acting and gives the log location when work is queued. If your session ends during the switch, reconnect from a paired device to check the result.
 
 `install` lists the service and SSH changes it plans to make and asks before making them. Pass `-y` or `--yes` to skip that question, which you must do when there's no terminal to answer it. Changes to the system SSH server may still need `sudo`, a password, or other operating system approval, which `--yes` doesn't skip. If no usable system SSH server is found, the list says so, and `install` sets up the service and this account's SSH aliases without inbound SSH.
 
@@ -113,7 +113,7 @@ On Windows, run `massrelay install --allow-administrator` in elevated PowerShell
 
 Windows also needs to allow the enrolling account to run an elevated recovery task when replacing a running service, including the **Log on as a batch job** right. If the task cannot start, MassRelay keeps the current service registration.
 
-To remove the service and MassRelay's SSH setup, run `massrelay uninstall` after stopping the profile from an access route independent of MassRelay. It lists the removals and asks first, with the same `--yes` option. Your enrollment, device keys, logs, the program, and your own SSH settings stay, as do the records that stop an old SSH alias from naming another device. The `Include` that `install` added to `~/.ssh/config` is removed with the last profile that needs it. Files that were changed since `install` wrote them are left in place and listed. If a removal fails partway, run `uninstall` again.
+To remove the service and MassRelay's SSH setup, run `massrelay uninstall`. If the service needs to stop, the command hands that step to a background worker. On Linux and macOS, it removes the system SSH configuration first so you can answer any sudo prompt in your terminal. It lists the removals and asks first, with the same `--yes` option. Your enrollment, device keys, logs, the program, and your own SSH settings stay, as do the records that stop an old SSH alias from naming another device. The `Include` that `install` added to `~/.ssh/config` is removed with the last profile that needs it. Files that were changed since `install` wrote them are left in place and listed. If a removal fails partway, run `uninstall` again.
 
 ## See what's happening
 
@@ -132,7 +132,7 @@ Diagnostics come from the operating system. Entries marked `[audit]` come from M
 Use `massrelay rename NEW_NAME` to change how this device introduces itself to peers. They learn the new name the next time you connect after mutual approval. Use `massrelay rename PEER NEW_NAME` to change a local alias using the peer's current alias or exact endpoint ID. Both forms preserve permissions and live connections.
 
 Use `massrelay decline PEER` to end a pairing. Use `massrelay revoke PEER` to cut off access immediately on this device and remove the peer from the network once membership syncs.
-These commands, `disable`, and `approve --reapprove` ask for confirmation because they can withdraw access. Pass `--force` to confirm that change in a script.
+These commands, `disable`, and `approve --reapprove` check for active sessions affected by the change. When sessions are active, rerun with `--force` to authorize disconnecting them. When idle, the command can ask for confirmation because it still withdraws access.
 
 ## What the relay can see
 
@@ -142,7 +142,7 @@ The relay also hosts an encrypted mailbox for membership and invites. It can see
 
 ## Update MassRelay
 
-Run `massrelay update` over MassRelay, SSH, or from a local terminal. It queues an independent worker and prints the log location. Your sessions stay live while the worker verifies the download, saves the previous executable and arms recovery. When the replacement is ready, the worker switches versions and ends active sessions and temporary exposures. Reconnect from a paired device after the switch. `massrelay update --force` uses the same checks and switch.
+Run `massrelay update` over MassRelay, SSH, or from a local terminal. It queues an independent worker and prints the log location. Your sessions stay live while the worker verifies the download, saves the previous executable and arms recovery. Plain `update` refuses when sessions or temporary exposures are active. The worker checks again just before switching and logs a refusal if activity began after queueing. Run `massrelay update --force` to authorize disconnecting those sessions at the switch. Reconnect from a paired device afterward.
 
 The worker checks fresh sessions from the peers connected before the switch. If there were no active sessions, any paired peer with a shell grant can provide the check. A peer on `0.6.0` can verify access automatically by briefly opening a shell using its existing grant. From an older peer, reconnect and run a command in a fresh shell. If the check fails, the worker restores the saved release. The recovery journal and log describe the result. The updater needs access to the public GitHub release and permission to restore the registered service.
 
@@ -150,26 +150,26 @@ After a reboot, Linux and macOS resume pending service recovery when the user's 
 
 For an enrolled device without a service, run `massrelay install` to register it. If its service is stopped, run `massrelay start` before `massrelay update` so the updater can identify the running version and its peer routes. If the command reports a pending update, use the log it prints to follow recovery.
 
-### Upgrade from v0.5.10 or v0.6.0
+### Upgrade from v0.5.10, v0.6.0, or v0.7.0
 
-The updater built into these two releases waits for idle. If an older update is still waiting, cancel that updater before starting the migration. Use Ctrl-C if it is running in your terminal. For a queued update, use the service manager to stop the separate update worker named in the update output, leaving the client service running.
+The updater built into v0.5.10 and v0.6.0 waits for idle. The updater built into v0.7.0 can disconnect live sessions even without the force flag. Download the v0.7.1 binary separately if you want the active-session consent check on your first upgrade. If an older update is still waiting, cancel that updater before starting the migration. Use Ctrl-C if it is running in your terminal. For a queued update, use the service manager to stop the separate update worker named in the update output, leaving the client service running.
 
-To upgrade while connections are active, download v0.7.0 into a separate directory and run that copy's `update` command against the existing profile. Use the same account and state directory as the running service. The worker will verify the replacement and update the executable at the service's existing path.
+To upgrade while connections are active, download v0.7.1 into a separate directory and run that copy's `update --force` command against the existing profile. Use the same account and state directory as the running service. The worker will verify the replacement and update the executable at the service's existing path.
 
-On Linux and macOS, use the v0.7.0 installer to download and check the binary. [install.sh](https://raw.githubusercontent.com/zorkian/massrelay/v0.7.0/install.sh)
+On Linux and macOS, use the v0.7.1 installer to download and check the binary. [install.sh](https://raw.githubusercontent.com/zorkian/massrelay/v0.7.1/install.sh)
 
 ```sh
-new="$HOME/.local/lib/massrelay/0.7.0"
-MASSRELAY_VERSION=v0.7.0 MASSRELAY_INSTALL_DIR="$new" sh ./install.sh
-"$new/massrelay" update
+new="$HOME/.local/lib/massrelay/0.7.1"
+MASSRELAY_VERSION=v0.7.1 MASSRELAY_INSTALL_DIR="$new" sh ./install.sh
+"$new/massrelay" update --force
 ```
 
-On Windows, use the v0.7.0 installer from an elevated PowerShell under the enrolling account. [install.ps1](https://raw.githubusercontent.com/zorkian/massrelay/v0.7.0/install.ps1)
+On Windows, use the v0.7.1 installer from an elevated PowerShell under the enrolling account. [install.ps1](https://raw.githubusercontent.com/zorkian/massrelay/v0.7.1/install.ps1)
 
 ```powershell
-$new = Join-Path $HOME 'bin\massrelay-0.7.0'
-.\install.ps1 -Version v0.7.0 -InstallDir $new
-& (Join-Path $new 'massrelay.exe') update
+$new = Join-Path $HOME 'bin\massrelay-0.7.1'
+.\install.ps1 -Version v0.7.1 -InstallDir $new
+& (Join-Path $new 'massrelay.exe') update --force
 ```
 
 Add the existing `--state-dir` if your service uses a custom profile. Check the update log and reconnect after the switch. The original command on your `PATH` can be used again once the log reports success. If you want to move the service to the new directory instead, run the new binary's `install` command and keep the previous executable available for recovery.

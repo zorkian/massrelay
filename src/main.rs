@@ -187,9 +187,13 @@ enum Command {
     /// Start this device's installed background service.
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     Start,
-    /// Refuse a restart when service recovery cannot be verified.
+    /// Restart this device's service with independent recovery.
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-    Restart,
+    Restart {
+        /// Allow active sessions to be disconnected at the restart.
+        #[arg(long)]
+        force: bool,
+    },
     #[cfg_attr(
         not(windows),
         doc = "Stop this device's installed background service for this login."
@@ -200,7 +204,7 @@ enum Command {
     )]
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     Stop {
-        /// Stop without asking for confirmation.
+        /// Allow active sessions to be disconnected and stop without asking for confirmation.
         #[arg(long)]
         force: bool,
     },
@@ -208,11 +212,11 @@ enum Command {
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     #[command(
         after_help = "Queues a worker that verifies the replacement and arms recovery before switching. \
-                      Active connections and temporary exposures end at the switch. \
+                      Refuses while sessions or temporary exposures are active unless you pass --force. \
                       If verification fails after the switch, the worker attempts to restore the previous version."
     )]
     Update {
-        /// Accept the standard update behavior, which disconnects active sessions at the switch.
+        /// Allow active sessions to be disconnected at the switch.
         #[arg(long)]
         force: bool,
     },
@@ -387,24 +391,11 @@ async fn execute(cli: Cli) -> Result<i32> {
         #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         Command::Start => background_service::control(&dir, ServiceAction::Start)?,
         #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-        Command::Restart => anyhow::bail!(
-            "MassRelay cannot guarantee recovery if the background service fails to start again. \
-             Nothing was changed. If you have another way in, use 'massrelay stop' then 'massrelay start'"
-        ),
+        Command::Restart { force } => return update::restart(&dir, force).await,
         #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-        Command::Stop { force } => {
-            access_confirmation::require(
-                &format!(
-                    "Stopping the background service for {} ends the sessions it carries. \
-                     Peers cannot reach it through MassRelay until the service starts again.",
-                    dir.display()
-                ),
-                force,
-            )?;
-            background_service::control(&dir, ServiceAction::Stop)?;
-        }
+        Command::Stop { force } => access_confirmation::stop(&dir, force).await?,
         #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-        Command::Update { .. } => return update::run(&dir).await,
+        Command::Update { force } => return update::run(&dir, force).await,
         #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         Command::UpdateSelfCheck => return update::self_check(&dir).await,
         #[cfg(windows)]

@@ -366,10 +366,20 @@ public static class MassRelayFixtureJob {
     $first = $service.ProcessId
 
     $restarted = Invoke-Device @('restart')
-    Assert ($restarted.ExitCode -ne 0) 'restart should refuse without a recovery path.'
-    $service = Get-DeviceService $name
-    Assert ($service.State -eq 'Running' -and $service.ProcessId -eq $first) 'restart changed the service despite refusing.'
-    Assert (Test-Runtime) 'The original runtime no longer answers after restart refused.'
+    Assert ($restarted.ExitCode -eq 0) "restart failed to queue: $($restarted.Error)"
+    $deadline = [DateTime]::UtcNow.AddSeconds(90)
+    do {
+        $service = Get-DeviceService $name
+        $log = Join-Path $state 'update.log'
+        if ($service.State -eq 'Running' -and $service.ProcessId -ne $first -and
+            (Test-Path -LiteralPath $log) -and ([IO.File]::ReadAllText($log) -match 'Restarted .*verified access')) {
+            break
+        }
+        Start-Sleep -Milliseconds 200
+    } while ([DateTime]::UtcNow -lt $deadline)
+    Assert ($service.State -eq 'Running' -and $service.ProcessId -ne $first) 'restart did not replace the service process.'
+    Assert (Test-Runtime) 'The replacement runtime does not answer after restart.'
+    Assert (([IO.File]::ReadAllText($log) -match 'Restarted .*verified access')) 'The restart worker did not verify access.'
 
     $stopped = Invoke-Device @('stop', '--force')
     Assert ($stopped.ExitCode -eq 0) "stop after restart failed: $($stopped.Error)"

@@ -66,6 +66,9 @@ pub struct Confirmation {
     /// prompts still apply.
     #[arg(short, long)]
     pub yes: bool,
+    /// Allow the command to disconnect active sessions.
+    #[arg(long)]
+    pub force: bool,
 }
 
 impl Confirmation {
@@ -138,12 +141,7 @@ struct Plan {
 impl Plan {
     /// Look, changing nothing. With `host_done`, system SSH was dealt with before a handoff
     /// and is not looked at again.
-    fn read(dir: &Path, host_done: bool, #[cfg(windows)] options: InstallOptions) -> Result<Self> {
-        let daemon = service::plan_install(
-            dir,
-            #[cfg(windows)]
-            options,
-        )?;
+    fn read(dir: &Path, daemon: service::InstallPlan, host_done: bool) -> Result<Self> {
         let client = ssh_install::describe_register(dir)?;
         // A device without a usable system SSH server still gets the rest. Any other refusal,
         // such as a configuration that is unsafe or unclear, stops the install here.
@@ -183,6 +181,8 @@ impl Plan {
 struct ApprovedInstall {
     approval: String,
     active: Vec<String>,
+    #[serde(default)]
+    force: bool,
 }
 
 fn digest<'a>(parts: impl Iterator<Item = &'a str>) -> String {
@@ -246,15 +246,14 @@ pub async fn install(
         );
         tokio::time::sleep(HANDOFF_GRACE).await;
     }
-    let plan = Plan::read(
+    let daemon = service::plan_install(
         &dir,
-        cfg!(unix) && handoff.is_some(),
         #[cfg(windows)]
         options,
     )?;
     match handoff {
-        Some(handoff) => finish(&dir, plan, handoff).await,
-        None => confirmed(&dir, plan, confirmation).await,
+        Some(handoff) => finish(&dir, Plan::read(&dir, daemon, cfg!(unix))?, handoff).await,
+        None => confirmed(&dir, daemon, confirmation).await,
     }
 }
 
@@ -273,7 +272,11 @@ fn handoff() -> Result<Option<Handoff>> {
 }
 
 /// Show the plan, and once it is confirmed carry it out or hand it over.
-async fn confirmed(dir: &Path, mut plan: Plan, confirmation: Confirmation) -> Result<()> {
+async fn confirmed(
+    dir: &Path,
+    mut daemon: service::InstallPlan,
+    confirmation: Confirmation,
+) -> Result<()> {
     let session = carried(dir, "install").await?;
     // A session with any sign of remote access may be carried by the running service even
     // where that cannot be told, as in a terminal multiplexer, or once the shell's variables
@@ -284,7 +287,8 @@ async fn confirmed(dir: &Path, mut plan: Plan, confirmation: Confirmation) -> Re
             let service = service::managed(dir)?;
             update::recovery::resume_install(dir, &service)?;
             bail!(
-                "recovery for an interrupted install is queued. Check install.log and run                  'massrelay install' after recovery finishes"
+                "recovery for an interrupted install is queued. Check install.log and run \
+                 'massrelay install' after recovery finishes"
             );
         }
         match recover(dir, None).await? {
@@ -301,14 +305,21 @@ async fn confirmed(dir: &Path, mut plan: Plan, confirmation: Confirmation) -> Re
     }
     let carrier = match &session {
         Some(session) => Some(session.runtime.clone()),
-        None if plan.daemon.registers_new() => None,
+        None if daemon.registers_new() => None,
         None => running_service(dir).await?,
     };
     if let Some(runtime) = &carrier {
         // Keeps the service, or restarts it only where the registration it replaces can be
         // put back to serve again, or refuses.
-        plan.daemon.carried_by(runtime)?;
+        daemon.carried_by(runtime)?;
     }
+    if !confirmation.force && carrier.is_some() && !daemon.keeps() {
+        crate::access_confirmation::check_reservation(dir, "install").await?;
+        if session.is_some() {
+            bail!("{}", crate::access_confirmation::busy("install", 1, 0));
+        }
+    }
+    let plan = Plan::read(dir, daemon, false)?;
     let separate = handed_over(
         Asked {
             independent,
@@ -386,18 +397,22 @@ async fn confirmed(dir: &Path, mut plan: Plan, confirmation: Confirmation) -> Re
         };
         let installed =
             tokio::task::block_in_place(|| plan.daemon.apply(&|program| check.answers(program)))?;
-        return connect(dir, &installed, plan.host);
+        return connect(dir, &installed, plan.host, confirmation.force);
     }
     let active = if carrier.is_some() {
         update::access_peers(dir).await?.active
     } else {
         Vec::new()
     };
-    let approval = serde_json::to_string(&ApprovedInstall { approval, active })?;
+    let approval = serde_json::to_string(&ApprovedInstall {
+        approval,
+        active,
+        force: confirmation.force,
+    })?;
     // Reloading the system's server ends no login outside Windows, and is undone unless the
     // server answers again. `sudo` may have to ask here.
     #[cfg(unix)]
-    set_up_host(plan.host).context(
+    set_up_host(plan.host, confirmation.force).context(
         "system SSH access to this device is not set up, so the service and aliases were left \
          as they were. Correct this and run 'massrelay install' again",
     )?;
@@ -482,7 +497,7 @@ async fn finish(dir: &Path, plan: Plan, handoff: Handoff) -> Result<()> {
         plan.daemon.stores_password(handoff.password.is_some());
         handoff.password.is_none() || plan.daemon.found_running()
     };
-    let mut baseline = false;
+    let mut baseline = None;
     if check_running {
         let runtime = tokio::time::timeout(
             crate::wire::RPC_TIMEOUT,
@@ -491,7 +506,7 @@ async fn finish(dir: &Path, plan: Plan, handoff: Handoff) -> Result<()> {
         .await
         .context("identify the running MassRelay service")??;
         plan.daemon.carried_by(&runtime)?;
-        baseline = true;
+        baseline = Some(runtime.pid);
     }
     let approved: ApprovedInstall = serde_json::from_str(&handoff.approval)
         .context("read the handoff's confirmed install plan")?;
@@ -503,7 +518,15 @@ async fn finish(dir: &Path, plan: Plan, handoff: Handoff) -> Result<()> {
     // The peers that reach the running service now, before anything is changed: the new
     // service, or the previous one put back, counts only once they can reach it again. A
     // service that was not running, or that is kept, has no access to lose.
-    let mut peers = if baseline && !plan.daemon.keeps() {
+    let _idle = if !approved.force
+        && !plan.daemon.keeps()
+        && let Some(pid) = baseline
+    {
+        Some(crate::access_confirmation::protect_idle(dir, "install", pid).await?)
+    } else {
+        None
+    };
+    let mut peers = if baseline.is_some() && !plan.daemon.keeps() {
         update::access_peers(dir).await.context(
             "find which peers reach this device before restarting its service. Nothing was \
              changed",
@@ -530,7 +553,7 @@ async fn finish(dir: &Path, plan: Plan, handoff: Handoff) -> Result<()> {
         // is undone by the next install from a local console.
         let service = service::managed(dir);
         let armed = match &service {
-            _ if !baseline => Ok(()),
+            _ if baseline.is_none() => Ok(()),
             Ok(service) => std::env::current_exe()
                 .context("find this program for recovery")
                 .and_then(|helper| update::recovery::arm_install(dir, service, &helper, &intent)),
@@ -556,7 +579,7 @@ async fn finish(dir: &Path, plan: Plan, handoff: Handoff) -> Result<()> {
         let disarmed = settled.and_then(|()| {
             intent::clear(dir, &lease)?;
             match &service {
-                Ok(service) if baseline => update::recovery::disarm_install(dir, service),
+                Ok(service) if baseline.is_some() => update::recovery::disarm_install(dir, service),
                 _ => Ok(()),
             }
         });
@@ -572,7 +595,7 @@ async fn finish(dir: &Path, plan: Plan, handoff: Handoff) -> Result<()> {
     #[cfg(unix)]
     register(dir, &installed)?;
     #[cfg(windows)]
-    connect(dir, &installed, plan.host)?;
+    connect(dir, &installed, plan.host, approved.force)?;
     say("MassRelay installation finished.");
     Ok(())
 }
@@ -684,9 +707,10 @@ fn connect(
     dir: &Path,
     installed: &Path,
     host: Result<host_ssh::InstallPlan, String>,
+    force: bool,
 ) -> Result<()> {
     register(dir, installed)?;
-    set_up_host(host).context(
+    set_up_host(host, force).context(
         "the background service is installed, but system SSH access to this device is not \
          set up. Correct this and run 'massrelay install' again",
     )
@@ -701,9 +725,9 @@ fn register(dir: &Path, installed: &Path) -> Result<()> {
     ssh_install::register(installed)
 }
 
-fn set_up_host(host: Result<host_ssh::InstallPlan, String>) -> Result<()> {
+fn set_up_host(host: Result<host_ssh::InstallPlan, String>, force: bool) -> Result<()> {
     match host {
-        Ok(plan) => plan.apply(),
+        Ok(plan) => plan.apply_with_force(force),
         Err(reason) => {
             say(format!(
                 "Inbound SSH setup is unavailable: {}",
@@ -714,12 +738,51 @@ fn set_up_host(host: Result<host_ssh::InstallPlan, String>) -> Result<()> {
     }
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
+struct ApprovedUninstall {
+    approval: String,
+    force: bool,
+}
+
 pub async fn uninstall(dir: &Path, confirmation: Confirmation) -> Result<()> {
+    let handoff = handoff()?;
     let dir = ssh_install::canonical(dir)?;
+    let authorized = match handoff {
+        Some(handoff) => {
+            #[cfg(unix)]
+            service::managed(&dir)?.verify_install_worker()?;
+            #[cfg(windows)]
+            ensure!(
+                handoff.password.is_none(),
+                "unexpected uninstall handoff password"
+            );
+            tokio::time::sleep(HANDOFF_GRACE).await;
+            Some(serde_json::from_str::<ApprovedUninstall>(
+                &handoff.approval,
+            )?)
+        }
+        None => None,
+    };
+    let force = authorized
+        .as_ref()
+        .map_or(confirmation.force, |approved| approved.force);
+    if !force {
+        crate::access_confirmation::check_profile(&dir, "uninstall").await?;
+    }
     let daemon = service::plan_uninstall(&dir)?;
-    let host = host_ssh::plan_uninstall(&dir)?;
+    // A Unix requester completes privileged SSH cleanup before handing off. Its worker
+    // checks the outstanding daemon and alias plans and never needs a sudo terminal.
+    let host = if cfg!(windows) || authorized.is_none() {
+        Some(host_ssh::plan_uninstall(&dir)?)
+    } else {
+        None
+    };
+    #[cfg(windows)]
+    if !force && host.as_ref().is_some_and(|plan| plan.may_restart()) {
+        crate::remote_safety::require_idle_sshd("uninstall")?;
+    }
     let client = ssh_install::plan_uninstall(&dir)?;
-    confirmation.ask(&listing(
+    let description = listing(
         &format!(
             "Uninstalling MassRelay for {} can disconnect peers and remove their way back in. \
              It keeps enrollment, device keys, logs and the program. It will:",
@@ -729,14 +792,35 @@ pub async fn uninstall(dir: &Path, confirmation: Confirmation) -> Result<()> {
             ("Background service", daemon.to_string()),
             (
                 "Inbound SSH to this device through the system server",
-                host.to_string(),
+                host.as_ref()
+                    .map_or_else(|| "completed".into(), ToString::to_string),
             ),
             (
                 "OpenSSH aliases for this account's connections to peers",
                 client.to_string(),
             ),
         ],
-    ))?;
+    );
+    let approval = if cfg!(windows) {
+        digest([env!("CARGO_PKG_VERSION"), description.as_str()].into_iter())
+    } else {
+        digest(
+            [
+                env!("CARGO_PKG_VERSION"),
+                &daemon.to_string(),
+                &client.to_string(),
+            ]
+            .into_iter(),
+        )
+    };
+    if let Some(authorized) = &authorized {
+        ensure!(
+            authorized.approval == approval,
+            "the uninstall plan changed after confirmation. Nothing was changed. Run 'massrelay uninstall' again"
+        );
+    } else {
+        confirmation.ask(&description)?;
+    }
 
     let _maintenance = intent::lease(&dir)?
         .context("another maintenance operation is running for this profile")?;
@@ -744,14 +828,69 @@ pub async fn uninstall(dir: &Path, confirmation: Confirmation) -> Result<()> {
         !install_pending(&dir)? && !dir.join(update::JOURNAL).try_exists()?,
         "finish pending maintenance recovery before uninstalling"
     );
-    // A crash can leave a control marker behind. The profile lock checks for a
-    // live owner and prevents one from starting during removal.
+
     let profile = dir.join(cli::DIR_NAME);
-    let _stopped = if profile.is_dir() {
-        Some(cli::claim_owner(&dir).context(
-            "uninstall requires a stopped profile. If it is running, stop it from \
-             an access route independent of MassRelay. Nothing was changed",
-        )?)
+    // A stale marker alone does not imply that a runtime is live.
+    let mut owner = if profile.is_dir() {
+        cli::claim_owner(&dir).ok()
+    } else {
+        None
+    };
+    let running = profile.is_dir() && owner.is_none();
+    #[cfg(not(windows))]
+    let separate = running;
+    #[cfg(windows)]
+    let separate = running
+        || (host.as_ref().is_some_and(|plan| plan.may_restart())
+            && !crate::remote_safety::is_independent().unwrap_or(false));
+    if authorized.is_none() && separate {
+        if running {
+            ensure!(
+                running_service(&dir).await?.is_some(),
+                "this profile is in use by a runtime that is not the installed service. Nothing was changed"
+            );
+            if !force {
+                crate::access_confirmation::check_reservation(&dir, "uninstall").await?;
+            }
+        }
+        let program = std::env::current_exe()?.canonicalize()?;
+        #[cfg(unix)]
+        {
+            let parent = program
+                .parent()
+                .context("the MassRelay executable has no directory")?;
+            update::check_ancestry(parent)?;
+            update::check_program(&program)?;
+        }
+        let receipt = serde_json::to_string(&ApprovedUninstall { approval, force })?;
+        let service = service::managed(&dir)?;
+        #[cfg(unix)]
+        if let Some(host) = host {
+            host.apply_with_force(force)
+                .context("system SSH cleanup failed; the background service was left running")?;
+        }
+        let log = service
+            .queue_uninstall(&program, &receipt)
+            .context("could not queue removal of the background service")?;
+        say(format!(
+            "Uninstall queued. A separate process will remove access for this profile. {log}"
+        ));
+        return Ok(());
+    }
+
+    let _idle = if running {
+        ensure!(
+            authorized.is_some(),
+            "the uninstall worker is required to stop a live service"
+        );
+        let runtime = running_service(&dir)
+            .await?
+            .context("this profile is in use by a runtime that is not the installed service")?;
+        if force {
+            None
+        } else {
+            Some(crate::access_confirmation::protect_idle(&dir, "uninstall", runtime.pid).await?)
+        }
     } else {
         None
     };
@@ -759,19 +898,23 @@ pub async fn uninstall(dir: &Path, confirmation: Confirmation) -> Result<()> {
         update::recovery::remove(&dir, &service)?;
     }
     daemon.apply().context(
-        "the background service was not removed, so its SSH setup was left in place. Correct \
-         this and run 'massrelay uninstall' again",
+        "the background service was not removed. Correct this and run 'massrelay uninstall' again",
     )?;
-    // Neither removal depends on the other, so one failing does not strand the other.
-    both(
-        host.apply()
+    if running {
+        owner = Some(cli::claim_owner(&dir).context(
+            "the service was removed, but another runtime took ownership before SSH cleanup",
+        )?);
+    }
+    let result = both(
+        host.map_or(Ok(()), |plan| plan.apply_with_force(force))
             .context("system SSH access to this device was not removed completely"),
         client
             .apply()
             .context("this account's OpenSSH aliases were not removed completely"),
     )
-    .context("run 'massrelay uninstall' again to finish")?;
-    Ok(())
+    .context("run 'massrelay uninstall' again to finish");
+    drop(owner);
+    result
 }
 
 /// A session that depends on the profile's runtime, which replacing its service ends.
