@@ -513,7 +513,7 @@ mod tests {
     /// relay in the queuing command's place, is refused while it exists, and the server
     /// learns which process connected.
     #[test]
-    fn the_handoff_pipe_has_one_server_and_admits_only_elevated_clients() -> Result<()> {
+    fn the_handoff_pipe_has_one_server_and_identifies_its_client() -> Result<()> {
         // Only an elevated command serves the pipe, which is labeled at its integrity.
         if !is_administrator()? {
             return Ok(());
@@ -543,13 +543,13 @@ mod tests {
         // SAFETY: a new handle owned here.
         let client = unsafe { File::from_raw_handle(handle) };
         assert_eq!(server.accept(Duration::from_secs(5))?, std::process::id());
-        // The pipe now waits: what the client writes is read whole.
-        (&client).write_all(&Reply::Refused("no".into()).encode())?;
-        assert_eq!(
-            server.reply(Duration::from_secs(5))?,
-            Reply::Refused("no".into())
-        );
-        drop((server, client));
+        // The synchronous write can wait for a reader, so run the two ends concurrently.
+        let writer =
+            thread::spawn(move || (&client).write_all(&Reply::Refused("no".into()).encode()));
+        let reply = server.reply(Duration::from_secs(5));
+        drop(server);
+        writer.join().expect("the pipe writer panicked")?;
+        assert_eq!(reply?, Reply::Refused("no".into()));
         assert!(Server::listen(&name).is_ok());
         Ok(())
     }
