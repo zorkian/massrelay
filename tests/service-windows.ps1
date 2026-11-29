@@ -367,17 +367,18 @@ public static class MassRelayFixtureJob {
 
     $restarted = Invoke-Device @('restart')
     Assert ($restarted.ExitCode -eq 0) "restart failed to queue: $($restarted.Error)"
+    Assert ($restarted.Output -match '(?m)^Restart queued\. Maintenance log[ \t]+([^\r\n]+)') "The restart did not name its worker log: $($restarted.Output)"
+    $log = $Matches[1]
     $deadline = [DateTime]::UtcNow.AddSeconds(90)
     do {
         $service = Get-DeviceService $name
-        $log = Join-Path $state 'update.log'
+        $restartLog = Get-Content -LiteralPath $log -Raw -ErrorAction SilentlyContinue
         if ($service.State -eq 'Running' -and $service.ProcessId -ne $first -and
-            (Test-Path -LiteralPath $log) -and ([IO.File]::ReadAllText($log) -match 'Restarted .*verified access')) {
+            $restartLog -match 'Restarted .*verified access') {
             break
         }
         Start-Sleep -Milliseconds 200
     } while ([DateTime]::UtcNow -lt $deadline)
-    $restartLog = Get-Content -LiteralPath $log -Raw -ErrorAction SilentlyContinue
     Assert ($service.State -eq 'Running' -and $service.ProcessId -ne $first) "restart did not replace the service process. Worker log: $restartLog"
     Assert (Test-Runtime) 'The replacement runtime does not answer after restart.'
     Assert ($restartLog -match 'Restarted .*verified access') "The restart worker did not verify access. Worker log: $restartLog"
