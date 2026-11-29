@@ -1,6 +1,6 @@
 [package]
 name = "massrelay"
-version = "0.5.10"
+version = "0.6.0"
 edition = "2024"
 description = "User-mode pocket networks for your own machines"
 
@@ -61,6 +61,15 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_Threading",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
+] }
+# Task Scheduler's COM interfaces, for the update's recovery worker. The same version the
+# network stack already builds.
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_System_Com",
+    "Win32_System_Ole",
+    "Win32_System_TaskScheduler",
+    "Win32_System_Variant",
 ] }
 
 [dev-dependencies]

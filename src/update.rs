@@ -10,8 +10,10 @@
 //! was idle and had closed admission (`exchange`). That connection also says which process it
 //! is. Nothing that takes its place can be hit by mistake, because nothing is aimed at a name.
 //!
-//! A runtime that does not answer control cannot be asked, and is therefore left alone: the
-//! update stays unfinished, with its journal and both program files kept, for a later run.
+//! The independent worker may also stop a failed provisional replacement after verifying
+//! that the registered service is still running the candidate for this transaction. The
+//! idle handoff is required to retire the original service. The saved image and journal
+//! remain available if restoration cannot be verified.
 //!
 //! # Order of work
 //!
@@ -62,10 +64,15 @@
 //! staging directory after the invoking process has exited, so the installed file is mapped
 //! by neither the service nor the command when it is replaced.
 
+pub(crate) mod recovery;
 mod release;
+mod route;
+pub(crate) use route::Access;
 
 use std::fs::{self, File};
-use std::io::{self, Read as _, Write as _};
+#[cfg(windows)]
+use std::io::Read as _;
+use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -86,15 +93,14 @@ use crate::wire;
 use release::{Release, Source, Version};
 
 const STAGING: &str = ".massrelay-update";
-const JOURNAL: &str = "update-journal.json";
+pub(crate) const JOURNAL: &str = "update-journal.json";
 const JOURNAL_FORMAT: &str = "massrelay-update-journal/2";
 const SELF_CHECK_FORMAT: &str = "massrelay-update-self-check/1";
 const SELF_CHECK_TIMEOUT: Duration = Duration::from_secs(60);
 /// The longest any one request to a service manager may take.
 pub(crate) const MANAGER_LIMIT: Duration = Duration::from_secs(60);
 
-/// The installed background service of one profile, as its service manager sees it. There is
-/// no way to stop it here, on purpose.
+/// The installed background service of one profile, as its service manager sees it.
 pub trait Service: Send + Sync {
     fn label(&self) -> String;
     /// The profile's connection audit file.
@@ -110,6 +116,59 @@ pub trait Service: Send + Sync {
     }
     /// Refuse now if this account may not start the service.
     fn controllable(&self) -> Result<()> {
+        Ok(())
+    }
+    /// Check any additional privileges needed to recover from a failed startup.
+    fn rollback_controllable(&self) -> Result<()> {
+        Ok(())
+    }
+    /// The process that might be starting the candidate, including during native startup.
+    fn candidate_pid(&self) -> Result<Option<u32>> {
+        Ok(match self.state()? {
+            Manager::Running(pid) => Some(pid),
+            _ => None,
+        })
+    }
+    /// An incarnation identifier that is not reused with a numeric process ID.
+    fn failed_candidate_identity(&self, _pid: u32) -> Result<String> {
+        bail!("this service manager cannot identify the failed replacement safely")
+    }
+    /// Whether this incarnation still maps the verified replacement image.
+    fn runs_candidate(&self, _pid: u32, _sha256: &str) -> bool {
+        false
+    }
+    /// Stop the exact failed replacement, after rechecking its registration.
+    fn stop_failed_candidate_stamped(&self, _program: &Path, _stamp: &str) -> Result<()> {
+        bail!("this service manager cannot stop the failed replacement safely")
+    }
+    fn recovery_directory(&self, _prepare: bool) -> Result<Option<PathBuf>> {
+        Ok(None)
+    }
+    fn seal_recovery_file(&self, _path: &Path) -> Result<()> {
+        Ok(())
+    }
+    /// Register and start a worker independent of the original updater and service.
+    fn arm_recovery(&self, _helper: &Path, _intent: &Path) -> Result<()> {
+        bail!("there is no independent recovery worker for this service")
+    }
+    /// Check that the service manager owns this worker before it can act.
+    fn verify_recovery_worker(&self) -> Result<()> {
+        bail!("could not verify the independent recovery worker")
+    }
+    #[cfg(unix)]
+    fn recovery_worker_pid(&self) -> Result<u32> {
+        bail!("the recovery worker is not running under a service manager")
+    }
+    /// Whether a native handoff still holds the update lock.
+    fn update_in_progress(&self) -> Result<bool> {
+        Ok(false)
+    }
+    /// Clear any active recovery registration that no longer has a transaction.
+    fn disarm_recovery(&self) -> Result<()> {
+        Ok(())
+    }
+    /// Unregister this profile's idle recovery worker during uninstall.
+    fn remove_recovery(&self, _helper: &Path, _intent: &Path) -> Result<()> {
         Ok(())
     }
     /// Whether the installed program can be replaced while the service runs from it.
@@ -166,6 +225,10 @@ pub trait Host: Send + Sync {
     fn hold(&self) -> Result<Held>;
     /// Whether no runtime owns the profile.
     fn released(&self) -> bool;
+    /// Whether a previously authorized peer can open a session with this runtime.
+    fn reaches_peer(&self, _peers: &Access, _timing: Timing) -> bool {
+        false
+    }
 }
 
 /// A request to give up, honoured only while the update is waiting.
@@ -195,6 +258,15 @@ impl<S: Service> Host for Live<S> {
 
     fn released(&self) -> bool {
         cli::claim_owner(&self.state_dir).is_ok()
+    }
+
+    fn reaches_peer(&self, peers: &Access, timing: Timing) -> bool {
+        self.handle.block_on(route::wait(
+            &self.state_dir.join(cli::DIR_NAME),
+            peers,
+            timing.verify,
+            timing.retry,
+        ))
     }
 }
 
@@ -514,8 +586,8 @@ impl Staging {
             .write(true)
             .open(&lock)
             .map_err(|error| denied(error, "write the update's lock"))?;
-        fs2::FileExt::try_lock_exclusive(&lock).map_err(|_| {
-            anyhow!(
+        fs2::FileExt::try_lock_exclusive(&lock).with_context(|| {
+            format!(
                 "another 'massrelay update' is already working on {}",
                 installed.display()
             )
@@ -660,7 +732,11 @@ impl Staging {
 /// The SHA-256 of a regular file, in hex.
 fn sha256_file(path: &Path) -> Result<String> {
     regular(path)?;
-    let mut file = File::open(path).with_context(|| format!("open {}", path.display()))?;
+    let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
+    sha256_reader(file)
+}
+
+pub(crate) fn sha256_reader(mut file: impl io::Read) -> Result<String> {
     let mut hash = Sha256::new();
     let mut buffer = vec![0u8; 1 << 16];
     loop {
@@ -763,6 +839,7 @@ struct SelfCheck {
 /// The `update-self-check` command: run by a staged candidate before it replaces anything.
 pub async fn self_check(state_dir: &Path) -> Result<i32> {
     let endpoint = cli::check_profile_for_update(state_dir).await?;
+    recovery::arm_legacy_driver(state_dir, &endpoint).await?;
     let report = SelfCheck {
         format: SELF_CHECK_FORMAT.into(),
         version: env!("CARGO_PKG_VERSION").into(),
@@ -960,6 +1037,12 @@ pub(crate) struct Journal {
     candidate_version: String,
     candidate_sha256: String,
     endpoint: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    failed_candidate: Option<String>,
+    #[serde(default, skip_serializing_if = "Access::is_empty")]
+    witnesses: Access,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    retired_pid: Option<u32>,
 }
 
 impl Journal {
@@ -1186,6 +1269,43 @@ pub(crate) fn await_service(host: &dyn Host, timing: Timing) -> Result<Identity>
     }
 }
 
+/// Older updaters expect the replacement to report health on the local channel.
+pub(crate) fn legacy_upgrade_peers(profile: &Path, endpoint: &str) -> Option<Access> {
+    recovery::legacy_peers(profile, endpoint)
+}
+
+pub(crate) async fn qualify_legacy_upgrade(profile: &Path, peers: &Access) -> bool {
+    let timing = Timing::default();
+    // Leave the 0.5.x driver's startup window time to see an explicit rejection
+    // and retire the replacement through the normal idle handshake.
+    route::wait(profile, peers, timing.verify / 2, timing.retry).await
+}
+
+/// Snapshot the authorized peers that could return after maintenance.
+pub(crate) async fn access_peers(state_dir: &Path) -> Result<Access> {
+    let status = route::status(&state_dir.join(cli::DIR_NAME)).await?;
+    Ok(route::peers(&status))
+}
+
+/// Verify that the same service process still serves clients after the check.
+pub(crate) fn verify_access(host: &dyn Host, peers: &Access, timing: Timing) -> Result<(), String> {
+    if peers.is_empty() {
+        // A newly enrolled profile can have no paired peer with access yet.
+        return Ok(());
+    }
+    let Serving::Managed(before) = serving(host) else {
+        return Err("the service was not ready for peer verification".into());
+    };
+    say("Waiting for peers to reconnect and verify access.");
+    if !host.reaches_peer(peers, timing) {
+        return Err("the required peers did not verify access after maintenance".into());
+    }
+    if !matches!(serving(host), Serving::Managed(after) if before == after) {
+        return Err("the runtime changed during peer verification".into());
+    }
+    Ok(())
+}
+
 /// Whether the service, as it would be started now, runs the installed program.
 fn launches(host: &dyn Host, journal: &Journal) -> Result<(), String> {
     match host.service().launches(&journal.installed) {
@@ -1296,7 +1416,16 @@ fn revalidate(
         }
         Err(error) => return Err(format!("the service manager did not answer: {error:#}")),
     }
-    let same = identity.executable.as_deref().map(Path::new) == Some(installed.as_path())
+    let path = identity.executable.as_deref();
+    let same_program = path.map(Path::new) == Some(installed.as_path())
+        || (cfg!(target_os = "linux")
+            && from.is_none()
+            && has_digest(installed, &journal.previous_sha256)
+            && path
+                .and_then(|path| path.strip_suffix(" (deleted)"))
+                .map(Path::new)
+                == Some(installed.as_path()));
+    let same = same_program
         && identity.endpoint == journal.endpoint
         && from.is_none_or(|from| identity.version == from.version);
     if !same {
@@ -1359,7 +1488,7 @@ fn exchange(
     timing: Timing,
     interrupt: &dyn Interrupt,
     what: &str,
-    ready: &mut dyn FnMut() -> Result<(), String>,
+    ready: &mut dyn FnMut(u32) -> Result<(), String>,
 ) -> Exchange {
     let service = host.service();
     let mut reported = None;
@@ -1400,7 +1529,7 @@ fn exchange(
     if let Err(cause) = revalidate(host, staging, journal, hold.identity(), from, to) {
         return Exchange::Refused(cause);
     }
-    if let Err(cause) = ready() {
+    if let Err(cause) = ready(pid) {
         return Exchange::Refused(cause);
     }
     let installed = &journal.installed;
@@ -1487,12 +1616,13 @@ fn revert(
     host: &dyn Host,
     state_dir: &Path,
     staging: &Staging,
-    journal: &Journal,
+    journal: &mut Journal,
     timing: Timing,
     interrupt: &dyn Interrupt,
+    observed: Option<Serving>,
 ) -> Result<Reverted, String> {
     let previous = journal.previous(staging);
-    let installed = &journal.installed;
+    let installed = &journal.installed.clone();
     let kept = format!(
         "The update stays unfinished: the previous program is kept at {} and the journal at \
          {}. Run 'massrelay update' again to finish",
@@ -1514,7 +1644,7 @@ fn revert(
             })
             .map_err(|error| format!("Could not restore the previous program: {error}"))
     };
-    let started = |()| {
+    let started = |journal: &Journal| {
         settle(host, journal, &previous, timing).map_err(|error| {
             format!(
                 "Version {} is back at {}, but its service is not up: {error}. {kept}, or run \
@@ -1524,7 +1654,7 @@ fn revert(
             )
         })
     };
-    match observe(host, timing) {
+    match observed.unwrap_or_else(|| observe(host, timing)) {
         Serving::Managed(identity)
             if identity.version == previous.version && identity.endpoint == journal.endpoint =>
         {
@@ -1535,7 +1665,7 @@ fn revert(
         Serving::Stopped => {
             put_back()
                 .map_err(|error| format!("{error}. {kept}"))
-                .and_then(started)?;
+                .and_then(|()| started(journal))?;
             Ok(Reverted::Restored)
         }
         Serving::Managed(_) => {
@@ -1549,10 +1679,10 @@ fn revert(
                 timing,
                 interrupt,
                 &what,
-                &mut || Ok(()),
+                &mut |_| Ok(()),
             );
             match exchanged {
-                Exchange::Begun(None) => started(()).map(|()| Reverted::Restored),
+                Exchange::Begun(None) => started(journal).map(|()| Reverted::Restored),
                 Exchange::Cancelled => Err(format!(
                     "The new version still has live sessions and was left running. {kept}"
                 )),
@@ -1562,6 +1692,57 @@ fn revert(
             }
         }
         Serving::Unsettled(state) => {
+            let mut stop_error = None;
+            // Preserve the original service and anything installed by another operator.
+            // Only the checked replacement of a durably recorded switch can be stopped.
+            if journal.phase == Phase::Switching
+                && let (Some(previous_pid), Ok(Some(candidate_pid))) =
+                    (journal.retired_pid, host.service().candidate_pid())
+                && candidate_pid != previous_pid
+                && has_digest(&previous.file, &previous.sha256)
+                && host.service().trusts(&previous.file).is_ok()
+                && launches(host, journal).is_ok()
+                && host.identify().is_err()
+            {
+                // Record the failed process before restoring the bytes. An automatic
+                // restart on Unix must run the saved version, even after SIGKILL.
+                // On Windows the process must exit before its image can be replaced.
+                let stopped = (|| {
+                    let stamp = host
+                        .service()
+                        .failed_candidate_identity(candidate_pid)
+                        .map_err(|error| format!("{error:#}"))?;
+                    if !has_digest(installed, &journal.candidate_sha256)
+                        && !(has_digest(installed, &journal.previous_sha256)
+                            && (journal.failed_candidate.as_deref() == Some(stamp.as_str())
+                                || host
+                                    .service()
+                                    .runs_candidate(candidate_pid, &journal.candidate_sha256)))
+                    {
+                        return Err(
+                            "the process was not identified as this failed replacement".into()
+                        );
+                    }
+                    journal.failed_candidate = Some(stamp.clone());
+                    journal
+                        .record(state_dir, Phase::Switching)
+                        .map_err(|error| format!("{error:#}"))?;
+                    if host.service().replaces_running() {
+                        put_back()?;
+                    }
+                    host.service()
+                        .stop_failed_candidate_stamped(installed, &stamp)
+                        .map_err(|error| format!("{error:#}"))
+                })();
+                match stopped {
+                    Ok(()) => {
+                        put_back().map_err(|error| format!("{error}. {kept}"))?;
+                        started(journal)?;
+                        return Ok(Reverted::Restored);
+                    }
+                    Err(error) => stop_error = Some(format!("{error:#}")),
+                }
+            }
             let mut note = "";
             if host.service().replaces_running() && put_back().is_ok() {
                 // Whatever starts next is the previous version. If the process that cannot
@@ -1572,7 +1753,10 @@ fn revert(
                 note = " The previous program is back on disk and runs when the service \
                         next starts.";
             }
-            Err(format!("{state}. It was not stopped.{note} {kept}"))
+            let stop_error = stop_error.map_or_else(String::new, |error| format!(" {error}."));
+            Err(format!(
+                "{state}. It was not stopped.{stop_error}{note} {kept}"
+            ))
         }
     }
 }
@@ -1591,7 +1775,8 @@ pub(crate) fn transact(
     let (previous, candidate) = (journal.previous(&staging), journal.candidate(&staging));
     let begun = {
         let armed = journal.clone();
-        let mut ready = || {
+        let mut ready = |retiring_pid| {
+            journal.retired_pid = Some(retiring_pid);
             journal
                 .record(state_dir, Phase::Switching)
                 .map_err(|error| format!("{error:#}"))
@@ -1628,7 +1813,8 @@ pub(crate) fn transact(
     };
     let settled = match problem {
         Some(problem) => Err(problem),
-        None => settle(host, &journal, &candidate, timing),
+        None => settle(host, &journal, &candidate, timing)
+            .and_then(|()| verify_access(host, &journal.witnesses, timing)),
     };
     let cause = match settled {
         Ok(()) => {
@@ -1647,10 +1833,23 @@ pub(crate) fn transact(
         "{cause}. Bringing back version {}.",
         previous.version
     ));
-    let reverted = match revert(host, state_dir, &staging, &journal, timing, interrupt) {
+    let reverted = match revert(
+        host,
+        state_dir,
+        &staging,
+        &mut journal,
+        timing,
+        interrupt,
+        None,
+    ) {
         Ok(reverted) => reverted,
         Err(stranded) => return Outcome::Stranded(format!("{cause}. {stranded}")),
     };
+    if let Err(error) = verify_access(host, &journal.witnesses, timing) {
+        return unclosed(format!(
+            "{cause}. The previous version is running, but its route is unverified: {error}. The update journal was kept"
+        ));
+    }
     match complete(host, state_dir, staging, &journal, &previous) {
         Ok(()) => match reverted {
             Reverted::Untouched => Outcome::Unchanged(cause),
@@ -1680,32 +1879,54 @@ fn recover(
     let Some((staging, journal)) = Journal::locked(state_dir, host.service())? else {
         return Ok(None);
     };
+    recover_locked(host, state_dir, staging, journal, timing, interrupt).map(Some)
+}
+
+fn recover_locked(
+    host: &dyn Host,
+    state_dir: &Path,
+    staging: Staging,
+    mut journal: Journal,
+    timing: Timing,
+    interrupt: &dyn Interrupt,
+) -> Result<String> {
     let (previous, candidate) = (journal.previous(&staging), journal.candidate(&staging));
     let unfinished = "an earlier update was interrupted and is still unfinished";
     let closed =
         |closed: Result<(), String>| closed.map_err(|error| anyhow!("{unfinished}: {error}"));
     if journal.phase == Phase::Armed {
         closed(close(state_dir, staging))?;
-        return Ok(Some(
-            "An earlier update was prepared but never started; it was discarded.".into(),
-        ));
+        return Ok("An earlier update was prepared but never started; it was discarded.".into());
     }
     let installed = &journal.installed;
-    // The run that was interrupted may have left a runtime that is still ending, or a service
-    // that is still starting. Nothing is decided until that has settled.
-    let _ = observe(host, timing);
-    if has_digest(installed, &candidate.sha256) && healthy(host, &journal, &candidate) {
+    // A service still retiring or starting may become a verifiable candidate.
+    // Pass the same observation to rollback so an unresponsive process uses
+    // only one startup window.
+    let observed = observe(host, timing);
+    if matches!(&observed, Serving::Managed(_))
+        && healthy(host, &journal, &candidate)
+        && verify_access(host, &journal.witnesses, timing).is_ok()
+    {
         closed(complete(host, state_dir, staging, &journal, &candidate))?;
-        return Ok(Some(format!(
+        return Ok(format!(
             "An earlier update to version {} had finished; it is running.",
             candidate.version
-        )));
+        ));
     }
     if has_digest(installed, &candidate.sha256) || has_digest(installed, &previous.sha256) {
-        let reverted = revert(host, state_dir, &staging, &journal, timing, interrupt)
-            .map_err(|error| anyhow!("{unfinished}. {error}"))?;
+        let reverted = revert(
+            host,
+            state_dir,
+            &staging,
+            &mut journal,
+            timing,
+            interrupt,
+            Some(observed),
+        )
+        .map_err(|error| anyhow!("{unfinished}. {error}"))?;
+        closed(verify_access(host, &journal.witnesses, timing))?;
         closed(complete(host, state_dir, staging, &journal, &previous))?;
-        return Ok(Some(match reverted {
+        return Ok(match reverted {
             Reverted::Untouched => format!(
                 "An earlier update was interrupted; version {} serves as before.",
                 previous.version
@@ -1714,7 +1935,7 @@ fn recover(
                 "An earlier update was interrupted; version {} was restored and is running.",
                 previous.version
             ),
-        }));
+        });
     }
     // Whatever was installed since supersedes the update, once it is seen to serve.
     let serves = matches!(
@@ -1728,11 +1949,11 @@ fn recover(
         installed.display()
     );
     closed(close(state_dir, staging))?;
-    Ok(Some(
+    Ok(
         "An earlier update was interrupted and the program was replaced since; its leftovers \
          were removed."
             .into(),
-    ))
+    )
 }
 
 // ------------------------------------------------------------- the command
@@ -1874,6 +2095,7 @@ async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) 
 
 /// Set by the scheduler in the detached worker.
 pub(crate) const QUEUED: &str = "MASSRELAY_QUEUED_UPDATE";
+pub(crate) const QUEUED_ACCESS: &str = "MASSRELAY_QUEUED_UPDATE_ACCESS";
 
 #[cfg(unix)]
 pub(crate) const DOWNLOAD_ENV: &[&str] = &[
@@ -1908,6 +2130,14 @@ fn in_worker(state_dir: &Path) -> Result<bool> {
 async fn queue_update(state_dir: &Path) -> Result<()> {
     let host = live(state_dir)?;
     let program = std::env::current_exe().context("find the running MassRelay executable")?;
+    // The requesting session may close the moment queueing succeeds. Capture
+    // it here, before the worker downloads anything or waits for the hold.
+    let access = if state_dir.join(JOURNAL).try_exists()? {
+        Access::default()
+    } else {
+        access_peers(state_dir).await?
+    };
+    let active = serde_json::to_string(&access.active)?;
     let queued = blocking(move || {
         #[cfg(unix)]
         {
@@ -1921,7 +2151,7 @@ async fn queue_update(state_dir: &Path) -> Result<()> {
                 "run the copy of MassRelay configured for this device's background service"
             );
         }
-        host.service.queue_update(&program)
+        host.service.queue_update(&program, &active)
     })
     .await??;
     #[cfg(windows)]
@@ -1941,16 +2171,19 @@ pub async fn run(state_dir: &Path) -> Result<i32> {
     let state_dir = state_dir
         .canonicalize()
         .context("resolve the device state directory")?;
+    if recovery::requested() {
+        return recovery::run(&state_dir).await;
+    }
     if !in_worker(&state_dir)? {
-        ensure!(
-            crate::remote_safety::is_independent().unwrap_or(false),
-            "update is unsafe from this session: MassRelay cannot verify that peers can \
-             reconnect after the switch. Run it from a local console that stays available \
-             if MassRelay stops. Nothing was changed"
-        );
         queue_update(&state_dir).await?;
         return Ok(0);
     }
+    let _maintenance = crate::installer::intent::lease(&state_dir)?
+        .context("another maintenance operation is running for this profile")?;
+    ensure!(
+        !crate::installer::install_pending(&state_dir)?,
+        "an install is pending for this profile; run 'massrelay install' to finish recovery"
+    );
     let profile = state_dir.join(cli::DIR_NAME);
     let host = live(&state_dir)?;
     let timing = Timing::default();
@@ -1977,9 +2210,15 @@ pub async fn run(state_dir: &Path) -> Result<i32> {
         profile.join(CONTROL.marker).try_exists()?,
         "this profile's service is not running. Run 'massrelay start', then 'massrelay update'"
     );
-    runtime::command(&profile, ControlRequest::Status)
+    let mut witnesses = access_peers(&state_dir)
         .await
         .context("this profile's runtime does not answer; nothing was changed")?;
+    if let Some(active) = std::env::var_os(QUEUED_ACCESS) {
+        let active = active
+            .into_string()
+            .map_err(|_| anyhow!("invalid queued peer list"))?;
+        witnesses.retain_active(serde_json::from_str(&active)?);
+    }
     let identity = identify(&profile).await.map_err(|_| {
         anyhow!(
             "the running service predates 'massrelay update' and cannot hand over while idle. \
@@ -1989,6 +2228,9 @@ pub async fn run(state_dir: &Path) -> Result<i32> {
     })?;
     let service = host.service();
     service.controllable()?;
+    service
+        .rollback_controllable()
+        .context("check whether the service can be recovered after a failed replacement")?;
     ensure!(
         service.state()? == Manager::Running(identity.pid),
         "the runtime answering for this profile (process {}) is not its installed service {}. \
@@ -2086,8 +2328,13 @@ pub async fn run(state_dir: &Path) -> Result<i32> {
             candidate_version: release.version.to_string(),
             candidate_sha256,
             endpoint: identity.endpoint.clone(),
+            failed_candidate: None,
+            witnesses,
+            retired_pid: None,
         };
         journal.record(&state_dir, Phase::Armed)?;
+        recovery::arm(host.as_ref(), &state_dir, &journal, identity.pid)
+            .context("arm independent recovery before the service can be stopped")?;
         Ok::<_, anyhow::Error>(Some(journal))
     }
     .await;
@@ -2210,6 +2457,8 @@ pub async fn apply_prepared(state_dir: &Path, recovering: bool) -> Result<i32> {
     let state_dir = state_dir
         .canonicalize()
         .context("resolve the device state directory")?;
+    let _maintenance = crate::installer::intent::lease(&state_dir)?
+        .context("another maintenance operation is running for this profile")?;
     let host = live(&state_dir)?;
     let timing = Timing::default();
     let interrupts = Interrupts::listen().context("listen for interruption")?;

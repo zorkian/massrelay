@@ -84,19 +84,46 @@
 //! and it never hands out the raw `Device`: every mutation goes through the
 //! registry. It does not manage OS services, installation or user state.
 //!
+//! # Call back
+//!
+//! `massrelay update` needs evidence that a replacement runtime admits a fresh session
+//! from a paired peer. That evidence cannot come from this device's own dial. A
+//! `CALLBACK_REQUEST` asks a paired peer to open one ordinary, non-elevated shell back to
+//! the device that asked, and to close it as soon as the shell is ready, without sending
+//! input:
+//!
+//! 1. The peer serves the request only on a fully authorized connection. It dials only
+//!    that connection's authenticated endpoint, so no one can aim it at a third device.
+//!    It uses its own address book and exchange, and the asking device's existing shell
+//!    grant. After reading the shell's `Ready`, the peer finishes its send stream and
+//!    waits for the destination to finish its output in response. It reports the outcome
+//!    on the original request. No grant, decision or pairing changes on either side.
+//! 2. The asking device publishes shell evidence from the inbound session itself after
+//!    accepting valid terminal input or reading an orderly FIN between input frames.
+//!    An SSH tunnel counts once client bytes are forwarded to the system SSH server
+//!    under an authorized key lease. This establishes the tunnel path, while SSH
+//!    authentication and login are handled inside that tunnel. Ping, ports and SSH
+//!    host lookups never count.
+//!
+//! Older peers read the request kind as malformed and close without a reply, so a
+//! callback to them can only fail. It never reads as success.
+//!
 //! # Parity gaps against the legacy daemon
 //!
 //! Persistent grants and defaults forward to loopback. Temporary exposures
 //! can choose a local target. Connections are logged through `super::audit` with
 //! fixed event reasons.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddrV4;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use iroh::endpoint::{Connection, RecvStream, SendStream};
 use iroh::{Endpoint, EndpointAddr};
+use serde::{Deserialize, Serialize};
+use tokio::sync::oneshot;
 
 use crate::tunnel::{self, Broken};
 use crate::wire::{self, Refusal as WireRefusal, Service, ServiceReply};
@@ -131,6 +158,58 @@ const REQUEST_VERSION: u8 = 1;
 const REQUEST_LEN: usize = 8;
 const PING_REQUEST: [u8; REQUEST_LEN] = [REQUEST_VERSION, 6, 0, 0, 0, 0, 0, 0];
 const PING_BYTES: usize = 16;
+/// Kinds 7 and 8 are the SSH requests (`ssh::INFO`, `ssh::TUNNEL`).
+const CALLBACK_REQUEST: [u8; REQUEST_LEN] = [REQUEST_VERSION, 9, 0, 0, 0, 0, 0, 0];
+/// Terminal size of a callback's shell, which no one sees.
+const CALLBACK_TERMINAL: (u16, u16) = (80, 24);
+
+/// A fresh inbound session from an authorized peer that demonstrated a usable path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Arrival {
+    /// The PTY started and the peer sent terminal input or finished its send stream.
+    Shell,
+    /// The tunnel forwarded peer bytes with its SSH key lease authorized at setup.
+    Ssh,
+}
+
+/// How a runtime dials peers: its endpoint, and where to find a peer.
+pub(super) type Dialer = (Endpoint, super::runtime::Addresses);
+
+/// The peers one watch waits for, and where its first arrival goes.
+type Waiter = (
+    BTreeSet<EndpointKey>,
+    oneshot::Sender<(EndpointKey, Arrival)>,
+);
+
+#[derive(Default)]
+struct Arrivals {
+    next: u64,
+    waiting: BTreeMap<u64, Waiter>,
+}
+
+/// Waits for usable inbound traffic from a session admitted while this watch exists.
+pub struct ArrivalWatch {
+    arrivals: Arc<Mutex<Arrivals>>,
+    id: u64,
+    rx: oneshot::Receiver<(EndpointKey, Arrival)>,
+}
+
+impl ArrivalWatch {
+    /// The first arrival. Pending forever after it has been taken.
+    pub async fn arrived(&mut self) -> (EndpointKey, Arrival) {
+        match (&mut self.rx).await {
+            Ok(arrival) => arrival,
+            Err(_) => std::future::pending().await,
+        }
+    }
+}
+
+impl Drop for ArrivalWatch {
+    fn drop(&mut self) {
+        let mut arrivals = self.arrivals.lock().expect("arrivals");
+        arrivals.waiting.remove(&self.id);
+    }
+}
 
 // Every refusal text a private destination sends. The reply bound is the
 // largest encoding of any of them, so it is a property of the format.
@@ -140,6 +219,7 @@ const MSG_SHELL_UNSUPPORTED: &str = "private shells are not supported on this pl
 const MSG_ELEVATED_UNSUPPORTED: &str = "elevated shells are only available on Windows";
 #[cfg(windows)]
 const MSG_ELEVATED_UNAVAILABLE: &str = "this device cannot start an administrator shell";
+const MSG_CALLBACK_UNCONFIRMED: &str = "the destination did not confirm the callback shell";
 const MSG_CONNECT: &str = "could not connect to the target";
 const MSG_RESOLVE: &str = "could not resolve the target";
 const MSG_ENDED: &str = "authorization ended";
@@ -154,6 +234,7 @@ const REPLY_MESSAGES: &[&str] = &[
     MSG_ELEVATED_UNSUPPORTED,
     #[cfg(windows)]
     MSG_ELEVATED_UNAVAILABLE,
+    MSG_CALLBACK_UNCONFIRMED,
     MSG_CONNECT,
     MSG_RESOLVE,
     MSG_ENDED,
@@ -270,6 +351,15 @@ fn shell_privilege_survives_framing_and_legacy_means_regular() {
     assert_eq!(PrivateRequest::decode(&legacy), Some(regular));
 }
 
+#[cfg(test)]
+#[test]
+fn releases_before_callbacks_read_the_request_as_malformed() {
+    // v0.5.10 decodes exactly these kinds, so it closes on a callback without a reply.
+    assert_eq!(PrivateRequest::decode(&CALLBACK_REQUEST), None);
+    assert!(!ssh::is_info(&CALLBACK_REQUEST) && !ssh::is_tunnel(&CALLBACK_REQUEST));
+    assert_ne!(CALLBACK_REQUEST, PING_REQUEST);
+}
+
 /// Why a served connection ended (for logs and tests).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Ended {
@@ -347,6 +437,12 @@ pub struct Node<M: Mailbox> {
     log: Arc<DeviceLog>,
     routes: Routes,
     versions: Arc<PeerVersions>,
+    /// Set by the runtime, so that a peer's callback request can be served.
+    dialer: OnceLock<Dialer>,
+    arrivals: Arc<Mutex<Arrivals>>,
+    /// Serve callback requests the way a release before them does.
+    #[cfg(test)]
+    predates_callbacks: std::sync::atomic::AtomicBool,
     /// Tunnels into this device's system SSH server.
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     ssh: ssh::Destination,
@@ -384,6 +480,10 @@ impl<M: Mailbox + Send + Sync + 'static> Node<M> {
             log,
             routes,
             versions,
+            dialer: OnceLock::new(),
+            arrivals: Arc::default(),
+            #[cfg(test)]
+            predates_callbacks: Default::default(),
             #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             ssh,
         }))
@@ -391,6 +491,57 @@ impl<M: Mailbox + Send + Sync + 'static> Node<M> {
 
     pub fn log(&self) -> &DeviceLog {
         &self.log
+    }
+
+    /// Let this node serve peers' callback requests by dialing from `dialer`. The first
+    /// call wins. Without one, callback requests are refused.
+    pub(super) fn set_dialer(&self, dialer: Dialer) {
+        let _ = self.dialer.set(dialer);
+    }
+
+    /// From now on, read callback requests as a release before them does: as malformed.
+    #[cfg(test)]
+    pub(super) fn predate_callbacks(&self) {
+        self.predates_callbacks
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn serves_callbacks(&self) -> bool {
+        #[cfg(test)]
+        return !self
+            .predates_callbacks
+            .load(std::sync::atomic::Ordering::SeqCst);
+        #[cfg(not(test))]
+        true
+    }
+
+    /// Watch for usable inbound traffic on a fresh session from one of `peers`.
+    pub fn watch_arrivals(&self, peers: BTreeSet<EndpointKey>) -> ArrivalWatch {
+        let (tx, rx) = oneshot::channel();
+        let mut arrivals = self.arrivals.lock().expect("arrivals");
+        arrivals.next += 1;
+        let id = arrivals.next;
+        arrivals.waiting.insert(id, (peers, tx));
+        ArrivalWatch {
+            arrivals: self.arrivals.clone(),
+            id,
+            rx,
+        }
+    }
+
+    fn arrived(&self, through: u64, peer: EndpointKey, arrival: Arrival) {
+        let mut arrivals = self.arrivals.lock().expect("arrivals");
+        let matched: Vec<u64> = arrivals
+            .waiting
+            .range(..=through)
+            .filter(|(_, (peers, _))| peers.contains(&peer))
+            .map(|(id, _)| *id)
+            .collect();
+        for id in matched {
+            if let Some((_, tx)) = arrivals.waiting.remove(&id) {
+                let _ = tx.send((peer, arrival));
+            }
+        }
     }
 
     pub(super) fn version_observations(&self) -> Observations {
@@ -831,6 +982,14 @@ impl<M: Mailbox + Send + Sync + 'static> Node<M> {
             };
             return (ended, None);
         }
+        if self.serves_callbacks() && read.as_deref().is_ok_and(|bytes| bytes == CALLBACK_REQUEST) {
+            let ended = tokio::select! {
+                biased;
+                why = auth.done() => over(why),
+                ended = self.call_back(auth, tx) => ended,
+            };
+            return (ended, None);
+        }
         let Ok(header) = read else {
             conn.close(0u32.into(), CLOSE_DONE);
             return (Ended::BadRequest, None);
@@ -863,20 +1022,49 @@ impl<M: Mailbox + Send + Sync + 'static> Node<M> {
             Served(Ended),
             Over(Refusal),
         }
+        // Only an already registered watcher can use this newly admitted session.
+        let through = self.arrivals.lock().expect("arrivals").next;
         let mut teardown = None;
         #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         let mut tunnel = None;
+        let arrival = match req {
+            Some(PrivateRequest {
+                service: Service::Shell,
+                ..
+            }) => Some(Arrival::Shell),
+            None if ssh_tunnel => Some(Arrival::Ssh),
+            _ => None,
+        };
         let serve = async {
             let connected = || track.connected(Some(conn));
+            let confirmed = || {
+                if let Some(arrival) = arrival {
+                    self.arrived(through, auth.remote(), arrival);
+                }
+            };
             match req {
                 Some(req) => {
-                    self.serve_service(&session, &req, rx, tx, &mut teardown, connected)
-                        .await
+                    self.serve_service(
+                        &session,
+                        &req,
+                        rx,
+                        tx,
+                        &mut teardown,
+                        (connected, confirmed),
+                    )
+                    .await
                 }
                 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
                 None => {
-                    self.serve_ssh(&session, ssh_info, rx, tx, &mut tunnel, connected)
-                        .await
+                    self.serve_ssh(
+                        &session,
+                        ssh_info,
+                        rx,
+                        tx,
+                        &mut tunnel,
+                        (connected, confirmed),
+                    )
+                    .await
                 }
                 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
                 None => {
@@ -913,7 +1101,7 @@ impl<M: Mailbox + Send + Sync + 'static> Node<M> {
         rx: &mut RecvStream,
         tx: &mut SendStream,
         tunnel: &mut Option<ssh::Tunnel>,
-        connected: impl FnOnce(),
+        (connected, confirmed): (impl FnOnce(), impl FnOnce() + Unpin),
     ) -> Ended {
         async fn unavailable(tx: &mut SendStream, message: &'static str) -> Ended {
             refuse(tx, WireRefusal::TargetUnavailable, message).await;
@@ -985,7 +1173,15 @@ impl<M: Mailbox + Send + Sync + 'static> Node<M> {
             }
             Err(_) => return denied(tx).await,
         }
-        let mut target = session.guard(stream);
+        let deadline = tokio::time::Instant::now() + self.ssh.lifetime();
+        let mut target = SshWitness {
+            target: session.guard(stream),
+            confirmed: Some(|| {
+                if tokio::time::Instant::now() < deadline {
+                    let _ = session.start_now(confirmed);
+                }
+            }),
+        };
         let mut guarded = session.guard(&mut *tx);
         if wire::send(&mut guarded, ServiceReply::Ready).await.is_err() {
             return Ended::PeerDisconnected;
@@ -996,7 +1192,7 @@ impl<M: Mailbox + Send + Sync + 'static> Node<M> {
             tokio::pin!(bridge);
             tokio::select! {
                 result = &mut bridge => result,
-                _ = tokio::time::sleep(self.ssh.lifetime()) => {
+                _ = tokio::time::sleep_until(deadline) => {
                     // Authentication has had its time; the connection stays.
                     if let Some(tunnel) = tunnel.as_mut() {
                         tunnel.expire();
@@ -1017,7 +1213,7 @@ impl<M: Mailbox + Send + Sync + 'static> Node<M> {
         rx: &mut RecvStream,
         tx: &mut SendStream,
         teardown: &mut Option<pty::Teardown>,
-        connected: impl FnOnce(),
+        (connected, confirmed): (impl FnOnce(), impl FnOnce()),
     ) -> Ended {
         let target = session.target.as_deref();
         match req.service {
@@ -1040,12 +1236,17 @@ impl<M: Mailbox + Send + Sync + 'static> Node<M> {
                     Ok(Ok(mut pty)) => {
                         *teardown = Some(pty.teardown());
                         connected();
-                        match serve_shell(session, &mut pty, rx, tx).await {
+                        match serve_shell(session, &mut pty, rx, tx, confirmed).await {
                             Ok(code) => {
                                 let _ = tx.finish();
-                                Ended::ShellExit(code)
+                                code.map_or(Ended::StreamClosed, Ended::ShellExit)
                             }
-                            Err(_) => Ended::ShellError,
+                            Err(_) => {
+                                // Dropping a send stream can implicitly finish it. A
+                                // callback must see a reset when the shell failed.
+                                let _ = tx.reset(0u32.into());
+                                Ended::ShellError
+                            }
                         }
                     }
                     Ok(Err(e)) if e.kind() == std::io::ErrorKind::Unsupported => {
@@ -1154,6 +1355,136 @@ impl<M: Mailbox + Send + Sync + 'static> Node<M> {
     ) -> Result<ServiceStream, PairError> {
         self.open_request(endpoint, addr, req.header(), Some(req))
             .await
+    }
+
+    /// Ask `addr` to open a shell back to this device (see "Call back"). `Ok` once the
+    /// peer reports that this device confirmed the callback FIN. An `Err` says why not, and a peer
+    /// that predates callbacks always ends in one.
+    pub(super) async fn request_callback(
+        &self,
+        endpoint: &Endpoint,
+        addr: EndpointAddr,
+    ) -> Result<(), String> {
+        let mut stream = self
+            .open_request(endpoint, addr, &CALLBACK_REQUEST, None)
+            .await
+            .map_err(|e| match e {
+                PairError::Refused(Refusal::ConnectionClosed) | PairError::Local(_) => format!(
+                    "could not ask for a callback: {e:?}. The peer may be offline or predate callbacks"
+                ),
+                _ => format!("could not ask for a callback: {e:?}"),
+            })?;
+        let outcome = async {
+            if let ServiceReply::Refused { message, .. } = &stream.reply {
+                return Err(format!("the peer refused to call back: {message}"));
+            }
+            let bytes = wire::read_frame_max(&mut stream.rx, max_reply_len())
+                .await
+                .map_err(|e| format!("the peer did not report its callback: {e}"))?;
+            match serde_json::from_slice::<ServiceReply>(&bytes) {
+                Ok(ServiceReply::Ready) => Ok(()),
+                Ok(ServiceReply::Refused { message, .. }) => {
+                    Err(format!("the peer could not open a shell here: {message}"))
+                }
+                Err(e) => Err(format!("the peer's callback report is malformed: {e}")),
+            }
+        };
+        let result = tokio::select! {
+            biased;
+            why = stream.auth.done() => Err(format!("the callback connection ended: {why:?}")),
+            result = outcome => result,
+        };
+        stream.conn.close(0u32.into(), CLOSE_DONE);
+        result
+    }
+
+    /// Serve a peer's callback request (see "Call back"): open one non-elevated shell to
+    /// exactly that peer, finish its input once ready, and report the outcome.
+    async fn call_back(&self, auth: &Authorization, tx: &mut SendStream) -> Ended {
+        let Some((endpoint, addresses)) = self.dialer.get() else {
+            refuse(tx, WireRefusal::TargetUnavailable, MSG_CONNECT).await;
+            return Ended::Refused(WireRefusal::TargetUnavailable);
+        };
+        if wire::send(&mut *tx, ServiceReply::Ready).await.is_err() {
+            return Ended::PeerDisconnected;
+        }
+        let peer = auth.remote();
+        let unavailable = || ServiceReply::Refused {
+            refusal: WireRefusal::TargetUnavailable,
+            message: MSG_CONNECT.into(),
+        };
+        let track = self.log.outbound(Service::Shell);
+        track.peer(&self.log, &peer);
+        let request = PrivateRequest {
+            service: Service::Shell,
+            terminal: Some(CALLBACK_TERMINAL),
+            elevated: false,
+        };
+        // Only the endpoint that asked, whatever the address book holds.
+        let addr = addresses(&peer).filter(|addr| addr.id.as_bytes() == &peer);
+        let report = match addr {
+            None => {
+                track.end("setup_failed", None);
+                unavailable()
+            }
+            Some(addr) => {
+                let opened = tokio::time::timeout(
+                    wire::RPC_TIMEOUT * 2,
+                    self.open_service(endpoint, addr, request),
+                )
+                .await;
+                audit::observe(self, false);
+                match opened {
+                    Ok(Ok(mut stream)) => {
+                        let report = match &stream.reply {
+                            ServiceReply::Ready => {
+                                track.connected(Some(&stream.conn));
+                                let confirmed = tokio::select! {
+                                    biased;
+                                    _ = stream.auth.done() => false,
+                                    result = tokio::time::timeout(
+                                        wire::RPC_TIMEOUT,
+                                        finish_callback_shell(&mut stream.tx, &mut stream.rx),
+                                    ) => matches!(result, Ok(Ok(()))),
+                                };
+                                if confirmed {
+                                    track.end("stream_closed", None);
+                                    ServiceReply::Ready
+                                } else {
+                                    track.end("setup_failed", None);
+                                    ServiceReply::Refused {
+                                        refusal: WireRefusal::TargetUnavailable,
+                                        message: MSG_CALLBACK_UNCONFIRMED.into(),
+                                    }
+                                }
+                            }
+                            ServiceReply::Refused { refusal, .. } => {
+                                track.end(refusal.reason(), None);
+                                stream.reply
+                            }
+                        };
+                        stream.conn.close(0u32.into(), CLOSE_DONE);
+                        report
+                    }
+                    Ok(Err(e)) => {
+                        track.end(audit::pair_error_reason(&e), None);
+                        ServiceReply::Refused {
+                            refusal: wire_refusal(&e),
+                            message: MSG_NOT_AUTHORIZED.into(),
+                        }
+                    }
+                    Err(_) => {
+                        track.end("deadline_elapsed", None);
+                        unavailable()
+                    }
+                }
+            }
+        };
+        if wire::send(&mut *tx, report).await.is_err() {
+            return Ended::PeerDisconnected;
+        }
+        let _ = tx.finish();
+        Ended::StreamClosed
     }
 
     pub(super) async fn open_ping(
@@ -1282,6 +1613,58 @@ async fn echo_ping(
     }
 }
 
+/// Observe the first input bytes accepted by the SSH socket, after the session guard's write.
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+struct SshWitness<T, F> {
+    target: T,
+    confirmed: Option<F>,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+impl<T: tokio::io::AsyncRead + Unpin, F: Unpin> tokio::io::AsyncRead for SshWitness<T, F> {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.get_mut().target).poll_read(cx, buf)
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+impl<T: tokio::io::AsyncWrite + Unpin, F: FnOnce() + Unpin> tokio::io::AsyncWrite
+    for SshWitness<T, F>
+{
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        let this = self.get_mut();
+        let written = std::pin::Pin::new(&mut this.target).poll_write(cx, buf);
+        if let std::task::Poll::Ready(Ok(1..)) = written
+            && let Some(confirmed) = this.confirmed.take()
+        {
+            confirmed();
+        }
+        written
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.get_mut().target).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.get_mut().target).poll_shutdown(cx)
+    }
+}
+
 /// Serve one shell over the native PTY: the existing shell frames (DATA,
 /// RESIZE in; DATA, EXIT out), input bounded by `terminal::MAX_INPUT_FRAME`.
 /// Input bytes go straight from the peer's frame to a guarded nonblocking
@@ -1294,7 +1677,8 @@ async fn serve_shell(
     pty: &mut pty::Pty,
     rx: &mut RecvStream,
     tx: &mut SendStream,
-) -> anyhow::Result<i32> {
+    confirmed: impl FnOnce(),
+) -> anyhow::Result<Option<i32>> {
     use terminal::{CHUNK, DATA, EXIT, RESIZE};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let mut exited = pty.take_exit();
@@ -1303,8 +1687,18 @@ async fn serve_shell(
     let mut input = session.guard(pty.writer());
     let mut output = pty.reader();
     let read_inputs = async {
+        let mut confirmed = Some(confirmed);
         loop {
-            let data = wire::read_frame_max(rx, terminal::MAX_INPUT_FRAME).await?;
+            let Some(data) = read_frame_or_fin(rx, terminal::MAX_INPUT_FRAME).await? else {
+                session
+                    .start_now(|| {
+                        if let Some(confirmed) = confirmed.take() {
+                            confirmed();
+                        }
+                    })
+                    .map_err(|r| anyhow::anyhow!("{r:?}"))?;
+                return Ok(None);
+            };
             match data.as_slice() {
                 #[cfg(windows)]
                 [RESIZE, _, _, _, _] => {}
@@ -1318,8 +1712,14 @@ async fn serve_shell(
                         .start_now(|| pty.resize(cols, rows))
                         .map_err(|r| anyhow::anyhow!("{r:?}"))??;
                 }
+                [DATA] => continue,
                 [DATA, bytes @ ..] => input.write_all(bytes).await?,
                 _ => anyhow::bail!("invalid shell input frame"),
+            }
+            if let Some(confirmed) = confirmed.take() {
+                session
+                    .start_now(confirmed)
+                    .map_err(|r| anyhow::anyhow!("{r:?}"))?;
             }
         }
     };
@@ -1352,7 +1752,37 @@ async fn serve_shell(
     };
     let [a, b, c, d] = code.to_be_bytes();
     wire::frame(&mut *tx, &[EXIT, a, b, c, d]).await?;
-    Ok(code)
+    Ok(Some(code))
+}
+
+/// EOF is evidence only between frames. A truncated frame or a reset is an error.
+async fn read_frame_or_fin(rx: &mut RecvStream, max: usize) -> anyhow::Result<Option<Vec<u8>>> {
+    use tokio::io::AsyncReadExt as _;
+
+    let mut first = [0];
+    if rx.read(&mut first).await?.is_none() {
+        return Ok(None);
+    }
+    Ok(Some(
+        wire::read_frame_max(&mut first.as_slice().chain(rx), max).await?,
+    ))
+}
+
+async fn finish_callback_shell(tx: &mut SendStream, rx: &mut RecvStream) -> anyhow::Result<()> {
+    tx.finish()?;
+    // Only a clean finish without an EXIT acknowledges the input FIN. Discard
+    // any output produced before the destination saw it.
+    while let Some(frame) = read_frame_or_fin(rx, terminal::MAX_OUTPUT_FRAME).await? {
+        anyhow::ensure!(
+            matches!(frame.as_slice(), [terminal::DATA, ..]),
+            "the shell ended before confirming the input FIN"
+        );
+    }
+    anyhow::ensure!(
+        tx.stopped().await?.is_none(),
+        "the destination stopped the callback input"
+    );
+    Ok(())
 }
 
 async fn denied(tx: &mut SendStream) -> Ended {

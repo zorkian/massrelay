@@ -57,7 +57,9 @@ type ReadAcl<'a> = &'a dyn Fn(&Path) -> Result<Vec<Ace>>;
 /// What a job runs.
 #[derive(Clone, Copy)]
 pub(super) enum Command<'a> {
-    Update,
+    Update {
+        active: &'a str,
+    },
     /// Finish the install a command confirmed, as `approval` names it.
     Install {
         approval: &'a str,
@@ -67,7 +69,7 @@ pub(super) enum Command<'a> {
 impl Command<'_> {
     fn name(self) -> &'static str {
         match self {
-            Self::Update => "update",
+            Self::Update { .. } => "update",
             Self::Install { .. } => "install",
         }
     }
@@ -157,7 +159,7 @@ impl OneShot<'_> {
                 // An update under way does what was asked. An install under way was
                 // confirmed by someone else's command, so this one is not queued.
                 ensure!(
-                    matches!(self.command, Command::Update),
+                    matches!(self.command, Command::Update { .. }),
                     "an install is already queued or running as {target}; nothing was queued. \
                      {follow}"
                 );
@@ -197,7 +199,9 @@ impl OneShot<'_> {
             one_line(&started.stderr)
         );
         Ok(match self.command {
-            Command::Update => format!("Update queued in the background as {target}. {follow}"),
+            Command::Update { .. } => {
+                format!("Update queued in the background as {target}. {follow}")
+            }
             Command::Install { .. } => {
                 format!("The install now runs in the background as {target}. {follow}")
             }
@@ -228,7 +232,7 @@ impl OneShot<'_> {
         // removes them and becomes the program; paths reach it as arguments, never as
         // script text.
         let worker = match self.command {
-            Command::Update => format!("export {}=1; ", crate::update::QUEUED),
+            Command::Update { .. } => format!("export {}=1; ", crate::update::QUEUED),
             Command::Install { .. } => String::new(),
         };
         let script = escape_xml(&format!(
@@ -237,7 +241,15 @@ impl OneShot<'_> {
         let label = &self.label;
         let name = self.command.name();
         let (confirmed, environment) = match self.command {
-            Command::Update => (String::new(), String::new()),
+            Command::Update { active } => (
+                String::new(),
+                format!(
+                    "\n  <key>EnvironmentVariables</key>\n  <dict>\n    <key>{}</key>\n    \
+                     <string>{}</string>\n  </dict>",
+                    crate::update::QUEUED_ACCESS,
+                    escape_xml(active)
+                ),
+            ),
             // The approval was shown to be confirmed; it is not secret.
             Command::Install { approval } => (
                 "\n    <string>--yes</string>".into(),
@@ -297,6 +309,15 @@ fn check_directory(dir: &Path, acl: ReadAcl) -> Result<()> {
         dir.display()
     );
     dir.ancestors().try_for_each(|path| check_acl(path, acl))
+}
+
+pub(super) fn check_job_path(path: &Path) -> Result<()> {
+    let dir = path.parent().context("the job file has no directory")?;
+    check_directory(dir, &extended_acl)?;
+    match fs::symlink_metadata(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        _ => check_file(path, &extended_acl),
+    }
 }
 
 fn prepare_log_directory(dir: &Path, acl: ReadAcl) -> Result<()> {
@@ -571,7 +592,7 @@ mod tests {
         let job = OneShot {
             domain: "gui/501",
             label: "com.massrelay.client.update".into(),
-            command: super::Command::Update,
+            command: super::Command::Update { active: "[]" },
             program: &program,
             dir: &dir,
             log: &log,
@@ -780,6 +801,8 @@ mod tests {
 [ "$MASSRELAY_QUEUED_INSTALL" = approved ]
 [ -z "${{MASSRELAY_SHELL_HOST+x}}" ]
 [ -z "${{SSH_CONNECTION+x}}" ]
+# What 'install' checks before it acts: launchd names this very process as the job's.
+/bin/launchctl print {install} | /usr/bin/grep -Eqx "[[:space:]]*pid = $$"
 /bin/launchctl bootout {session}
 echo finished
 "#
@@ -806,7 +829,7 @@ echo finished
             OneShot {
                 domain: &domain,
                 label: format!("{label}.session"),
-                command: super::Command::Update,
+                command: super::Command::Update { active: "[]" },
                 program: &waiting,
                 dir: &root,
                 log: &session_log,
@@ -848,7 +871,7 @@ echo finished
         let job = OneShot {
             domain: "gui/501",
             label: "com.massrelay.client.update".into(),
-            command: super::Command::Update,
+            command: super::Command::Update { active: "[]" },
             program: &program,
             dir: &dir,
             log: &log,

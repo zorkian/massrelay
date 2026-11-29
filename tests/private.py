@@ -381,7 +381,6 @@ def _exercise(binary, root, processes):
         granted, paired = cli("a", "list").stdout, peers("a")
         # A restart without a recovery path leaves the original session connected.
         declined(args("a", "restart"))
-        declined(args("a", "update"))
         declined(args("a", "uninstall", "--yes"))
         # These remove access on purpose, so each needs explicit consent wherever it runs.
         denied_backup = root / "denied-backup"

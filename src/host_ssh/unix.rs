@@ -1,13 +1,9 @@
 //! The system OpenSSH server on Linux (systemd) and macOS (Remote Login).
 //!
-//! MassRelay itself never runs with more rights than the account's. A plan runs system
-//! programs with those rights only, within a time limit, and creates nothing. Applying a
-//! change runs the fixed programs below through `sudo`, which authenticates the account
-//! itself: `cat`, `ls` and `test` to read private configuration; a constant `sh` script,
-//! using `mkdir`, `sleep` and `rmdir`, to hold the machine's lock; `sshd -t` and `-T` to
-//! check a copy; `cp`, `tee`, `sync`, `mv` and `rm` to replace the configuration; and
-//! `systemctl reload`. The new file is staged beside the old one, so it is never writable by
-//! the account between check and use.
+//! Planning uses the account's own rights. Applying uses sudo for inspection, staging
+//! and the machine lock, then gives the actual change to the system's recovery job.
+
+mod recovery;
 
 use std::{
     cell::LazyCell,
@@ -27,7 +23,7 @@ use anyhow::{Context, Result, bail, ensure};
 
 use super::{
     Purpose, Unavailable, check_version, scanned_key,
-    setup::{Access, Held, NeedsAdministrator, Reload, Staged, System},
+    setup::{Access, Held, NeedsAdministrator, Reload, Staged, System, configuration},
     valid_user,
 };
 use crate::{
@@ -58,8 +54,9 @@ until /bin/mkdir -m 700 "$1" 2>/dev/null; do
     [ "$n" -lt 60 ] || exit 75
     /bin/sleep 1
 done
-trap '/bin/rmdir "$1"' 0
+trap '/bin/rm -f "$1/lease"; /bin/rmdir "$1"' 0
 trap 'exit 1' 1 2 13 15
+printf '%s\n' "$2" > "$1/lease" || exit 1
 echo held
 /bin/cat >/dev/null"#;
 /// `HOLD`'s exit status when another holder stayed.
@@ -178,7 +175,6 @@ impl Unix {
             Some(input) => (|| {
                 let mut child = command
                     .stdin(Stdio::piped())
-                    // `tee` repeats its input, which nothing here wants.
                     .stdout(Stdio::null())
                     .stderr(Stdio::piped())
                     .spawn()?;
@@ -187,7 +183,10 @@ impl Unix {
                     .take()
                     .map_or(Ok(()), |mut stdin| stdin.write_all(input));
                 let output = child.wait_with_output()?;
-                written.map(|()| output)
+                if output.status.success() {
+                    written?;
+                }
+                Ok(output)
             })(),
         }
         .with_context(|| format!("run {program} through sudo"))?;
@@ -623,13 +622,21 @@ impl System for Unix {
     fn stage(&self, contents: &[u8]) -> Result<Staged> {
         // Each copy has its own name: several are compared with one another.
         static COPIES: AtomicU64 = AtomicU64::new(0);
-        let mut name = self.config.clone().into_os_string();
-        name.push(format!(
-            ".massrelay-{}-{}",
+        let name = format!(
+            ".massrelay-sshd-check-{}-{}",
             std::process::id(),
             COPIES.fetch_add(1, Ordering::Relaxed)
-        ));
-        let path = PathBuf::from(name);
+        );
+        let directory = self
+            .config
+            .parent()
+            .context("the SSH configuration has no directory")?;
+        let path = directory.join(name);
+        let original = self
+            .read_config(Access::Administrator)?
+            .context("the SSH configuration disappeared during verification")?;
+        let files = configuration(self, &original, Access::Administrator)?;
+        recovery::check_includes(&files, directory, std::slice::from_ref(&path))?;
         let (sudo, remove) = (self.tools.sudo.clone(), path.clone());
         let staged = Staged::new(path.clone(), move || {
             let _ = Command::new(sudo)
@@ -663,10 +670,15 @@ impl System for Unix {
     }
 
     fn exclusive(&self) -> Result<Held> {
+        let mut random = [0_u8; 16];
+        getrandom::fill(&mut random)
+            .map_err(|error| anyhow::anyhow!("make an SSH recovery lease: {error}"))?;
+        let lease = u128::from_ne_bytes(random).to_string();
         let mut holder = self
             .command(Access::Administrator, "/bin/sh")
             .args(["-c", HOLD, "massrelay-lock"])
             .arg(&self.lock)
+            .arg(lease)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -678,6 +690,7 @@ impl System for Unix {
         }
         let mut lock = Lock { holder, input };
         if said.trim_end() == "held" {
+            self.recovery("check", &[], None)?;
             return Ok(Box::new(lock));
         }
         drop(lock.input.take());
@@ -716,27 +729,16 @@ impl System for Unix {
         Ok(())
     }
 
-    fn replace(&self, staged: Staged, expected: &[u8]) -> Result<()> {
-        ensure!(
-            self.read_config(Access::Administrator)?.as_deref() == Some(expected),
-            "{} changed while it was being updated; it was not replaced",
-            self.config.display()
-        );
-        // The new file reaches the disk before it takes the old one's name.
-        self.administer("/bin/sync", &[], None)?;
-        self.administer(
-            "/bin/mv",
-            &[
-                "-f".as_ref(),
-                "--".as_ref(),
-                staged.path.as_os_str(),
-                self.config.as_os_str(),
-            ],
-            None,
-        )?;
-        staged.consumed();
-        self.administer("/bin/sync", &[], None)?;
-        Ok(())
+    fn apply_protected(
+        &self,
+        transaction: super::setup::Transaction<'_>,
+        finish: &mut dyn FnMut() -> Result<()>,
+    ) -> Option<Result<(), super::setup::Failed>> {
+        Some(self.apply_recovery(transaction, finish))
+    }
+
+    fn replace(&self, _staged: Staged, _expected: &[u8]) -> Result<()> {
+        bail!("Unix SSH configuration changes require the persistent recovery job")
     }
 
     fn running(&self) -> Result<()> {
@@ -795,13 +797,8 @@ impl System for Unix {
         )
     }
 
-    fn reload(&self, reload: &Reload) -> Result<()> {
-        if let Reload::Service(unit) = reload {
-            let systemctl = self.tools.systemctl.to_str().context("systemctl's path")?;
-            self.administer(systemctl, &["reload".as_ref(), unit.as_ref()], None)
-                .with_context(|| format!("reload {unit}"))?;
-        }
-        Ok(())
+    fn reload(&self, _reload: &Reload) -> Result<()> {
+        bail!("Unix SSH reloads require the persistent recovery job")
     }
 
     fn listener_key(&self, port: u16) -> Result<Option<String>> {
@@ -820,9 +817,8 @@ impl System for Unix {
     }
 
     fn rights(&self) -> &'static str {
-        "sudo, which may ask for your password, runs cat, ls, test, sh (to hold this \
-         machine's\n            lock), sshd, cp, tee, sync, mv, rm and systemctl. An \
-         account without sudo\n            cannot do this"
+        "sudo, which may ask for your password, inspects SSH and registers a persistent \
+         system recovery job to apply, check and if necessary restore its configuration"
     }
 
     fn describe(&self, reload: &Reload) -> String {

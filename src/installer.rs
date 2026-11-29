@@ -6,11 +6,17 @@
 //! (this account's OpenSSH client) and `host_ssh` (the system's SSH server).
 //!
 //! An install can be asked for in a session that depends on MassRelay: its shell, or an SSH
-//! login it carries. A service that is already exactly as the install would make it is then
-//! left running. Otherwise the steps that can end the session go to a separate process of the
-//! platform's own kind, as `update` uses, which makes only what was confirmed ([`Handoff`]).
-//! Steps that need this terminal stay in the session: a password, and outside Windows the
-//! system SSH server, since `sudo` asks there and reloading that server ends no login.
+//! login it carries. Any session with a sign of remote access is taken to depend on the
+//! running service, since what carries it cannot always be told. A service that is already
+//! exactly as the install would make it is then left running. A restart is made only where
+//! the registration it replaces can be put back to start the carrying runtime again, and then
+//! by a separate process of the platform's own kind, as `update` uses, which makes only what
+//! was confirmed ([`Handoff`]), counts the new service only once it answers, and otherwise
+//! puts the previous one back and checks that it answers. Steps that need this terminal stay
+//! in the session: a password, and outside Windows the system SSH server, since `sudo` asks
+//! there and reloading that server ends no login and is undone unless the server answers.
+//! On Windows, where restarting that server ends SSH logins, a session that may be one hands
+//! that over too.
 
 use std::io::{self, BufRead, IsTerminal as _, Write};
 use std::path::Path;
@@ -22,6 +28,8 @@ use sha2::{Digest, Sha256};
 #[cfg(windows)]
 use crate::windows_service::InstallOptions;
 use crate::{private::cli, ssh_install};
+
+pub(crate) mod intent;
 
 use crate::{
     background_service as service, host_ssh,
@@ -130,12 +138,7 @@ struct Plan {
 impl Plan {
     /// Look, changing nothing. With `host_done`, system SSH was dealt with before a handoff
     /// and is not looked at again.
-    fn read(
-        dir: &Path,
-        host_done: bool,
-        independent: bool,
-        #[cfg(windows)] options: InstallOptions,
-    ) -> Result<Self> {
+    fn read(dir: &Path, host_done: bool, #[cfg(windows)] options: InstallOptions) -> Result<Self> {
         let daemon = service::plan_install(
             dir,
             #[cfg(windows)]
@@ -144,7 +147,7 @@ impl Plan {
         let client = ssh_install::describe_register(dir)?;
         // A device without a usable system SSH server still gets the rest. Any other refusal,
         // such as a configuration that is unsafe or unclear, stops the install here.
-        let host = if host_done || (!independent && daemon.registers_new()) {
+        let host = if host_done {
             Err(String::new())
         } else {
             match host_ssh::plan_install(dir) {
@@ -176,6 +179,12 @@ impl Plan {
     }
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
+struct ApprovedInstall {
+    approval: String,
+    active: Vec<String>,
+}
+
 fn digest<'a>(parts: impl Iterator<Item = &'a str>) -> String {
     let mut digest = Sha256::new();
     for part in parts {
@@ -186,11 +195,29 @@ fn digest<'a>(parts: impl Iterator<Item = &'a str>) -> String {
     format!("{:x}", digest.finalize())
 }
 
-/// Whether an install from a session that depends on MassRelay must be finished by another
-/// process: when the service is to be restarted, and for an SSH login on Windows, where
-/// restarting the system's server can end it.
-fn handed_over(kept: bool, ssh: bool, windows: bool) -> bool {
-    !kept || (windows && ssh)
+/// What an install has found about the session asking for it.
+#[derive(Clone, Copy)]
+struct Asked {
+    /// No sign of remote access: a local console.
+    independent: bool,
+    /// How the session is known to depend on MassRelay: through an SSH login it carries
+    /// (`Some(true)`), or as a shell of its runtime.
+    carried_ssh: Option<bool>,
+    /// A running service has to be taken to carry the session.
+    carrier: bool,
+    /// That service is left running as it is.
+    kept: bool,
+    /// System SSH is to be set up.
+    host: bool,
+}
+
+/// Whether the install has to be finished by another process, which neither the service's
+/// restart nor the end of this session reaches: when the service carrying the session, or
+/// that may carry it, restarts, and on Windows, where restarting the system's server ends
+/// every SSH login, when the session may be one.
+fn handed_over(asked: Asked, windows: bool) -> bool {
+    let exposed = !asked.independent && asked.carried_ssh != Some(false);
+    (asked.carrier && !asked.kept) || (windows && exposed && asked.host)
 }
 
 pub async fn install(
@@ -206,12 +233,12 @@ pub async fn install(
         dir.display()
     );
     let dir = ssh_install::canonical(dir)?;
-    let independent = crate::remote_safety::is_independent().unwrap_or(false);
     if handoff.is_some() {
-        ensure!(
-            independent,
-            "unsafe to finish an install from this session. Nothing was changed"
-        );
+        // Outside Windows the approval is a variable, which any shell can set: only the
+        // service manager's own job may act on it. Windows hands it over on a pipe that the
+        // queuing command alone could write to.
+        #[cfg(unix)]
+        service::managed(&dir)?.verify_install_worker()?;
         ensure!(
             carried(&dir, "install").await?.is_none(),
             "the process that was to finish the install still depends on MassRelay; it \
@@ -222,13 +249,12 @@ pub async fn install(
     let plan = Plan::read(
         &dir,
         cfg!(unix) && handoff.is_some(),
-        independent,
         #[cfg(windows)]
         options,
     )?;
     match handoff {
         Some(handoff) => finish(&dir, plan, handoff).await,
-        None => confirmed(&dir, plan, confirmation, independent).await,
+        None => confirmed(&dir, plan, confirmation).await,
     }
 }
 
@@ -247,80 +273,59 @@ fn handoff() -> Result<Option<Handoff>> {
 }
 
 /// Show the plan, and once it is confirmed carry it out or hand it over.
-async fn confirmed(
-    dir: &Path,
-    mut plan: Plan,
-    confirmation: Confirmation,
-    independent: bool,
-) -> Result<()> {
+async fn confirmed(dir: &Path, mut plan: Plan, confirmation: Confirmation) -> Result<()> {
     let session = carried(dir, "install").await?;
-    let running = if let Some(session) = &session {
-        Some(session.runtime.clone())
-    } else if plan.daemon.registers_new() {
-        None
-    } else {
-        let host = update::installed_service(dir)?;
-        match host.service().state()? {
-            update::Manager::Running(pid) => {
-                let runtime = tokio::time::timeout(
-                    crate::wire::RPC_TIMEOUT,
-                    update::identify(&dir.join(cli::DIR_NAME)),
-                )
-                .await
-                .context("identify the running service before installing")??;
-                ensure!(
-                    runtime.pid == pid,
-                    "the running service could not be verified; nothing was changed"
-                );
-                Some(runtime)
-            }
-            update::Manager::Stopped => None,
-            update::Manager::Pending(state) => {
-                anyhow::bail!(
-                    "the service is {state}; retry once it is running normally or stopped. Nothing was changed"
-                );
-            }
+    // A session with any sign of remote access may be carried by the running service even
+    // where that cannot be told, as in a terminal multiplexer, or once the shell's variables
+    // are gone. Doubt counts as remote.
+    let independent = session.is_none() && crate::remote_safety::is_independent().unwrap_or(false);
+    if install_pending(dir)? {
+        if !independent {
+            let service = service::managed(dir)?;
+            update::recovery::resume_install(dir, &service)?;
+            bail!(
+                "recovery for an interrupted install is queued. Check install.log and run                  'massrelay install' after recovery finishes"
+            );
         }
-    };
-    if let Some(runtime) = &running {
-        plan.daemon.carried_by(runtime)?;
-        ensure!(
-            plan.daemon.keeps() && is_this_program(runtime, &std::env::current_exe()?),
-            "install would replace the running service and MassRelay cannot verify recovery. \
-             Nothing was changed. Apply registration changes when the service is stopped and \
-             you have another route to the machine"
-        );
-    }
-    // Starting a stopped or new service cannot replace a working runtime.
-    // The shared SSH server still has to be left alone.
-    let starts_stopped = !independent
-        && running.is_none()
-        && !dir
-            .join(cli::DIR_NAME)
-            .join(runtime::CONTROL.marker)
-            .try_exists()?;
-    ensure!(
-        independent || plan.daemon.keeps() || starts_stopped,
-        "unsafe to install from this session: the background service may have to restart, and \
-         MassRelay cannot verify that you can reconnect. Nothing was changed"
-    );
-    let separate = independent
-        && session
-            .as_ref()
-            .is_some_and(|session| handed_over(plan.daemon.keeps(), session.ssh, cfg!(windows)));
-    let approval = plan.approval();
-    let host_changes = if starts_stopped {
-        "Leave the system SSH server as it is. Inbound SSH setup requires a console \
-         or access route independent of MassRelay."
-            .into()
-    } else {
-        match &plan.host {
-            Ok(plan) => plan.to_string(),
-            Err(reason) => format!(
-                "unavailable, so nothing is changed here: {reason}\n\
-                 run 'massrelay install' again once that is corrected"
+        match recover(dir, None).await? {
+            Recovered::InProgress => bail!(
+                "an earlier install, or its recovery, is still running for this profile. \
+                 Nothing was changed; run 'massrelay install' again once it has finished"
+            ),
+            // What was shown may have been what the recovery changed.
+            Recovered::Nothing | Recovered::Restored => bail!(
+                "an earlier install was interrupted; the previous service is registered \
+                 again and answers. Nothing else was changed. Run 'massrelay install' again"
             ),
         }
+    }
+    let carrier = match &session {
+        Some(session) => Some(session.runtime.clone()),
+        None if plan.daemon.registers_new() => None,
+        None => running_service(dir).await?,
+    };
+    if let Some(runtime) = &carrier {
+        // Keeps the service, or restarts it only where the registration it replaces can be
+        // put back to serve again, or refuses.
+        plan.daemon.carried_by(runtime)?;
+    }
+    let separate = handed_over(
+        Asked {
+            independent,
+            carried_ssh: session.as_ref().map(|session| session.ssh),
+            carrier: carrier.is_some(),
+            kept: plan.daemon.keeps(),
+            host: plan.host.is_ok(),
+        },
+        cfg!(windows),
+    );
+    let approval = plan.approval();
+    let host_changes = match &plan.host {
+        Ok(plan) => plan.to_string(),
+        Err(reason) => format!(
+            "unavailable, so nothing is changed here: {reason}\n\
+             run 'massrelay install' again once that is corrected"
+        ),
     };
     let mut sections = vec![
         ("Background service", plan.daemon.to_string()),
@@ -342,9 +347,11 @@ async fn confirmed(
              and the aliases"
         };
         sections.push((
-            "This session depends on MassRelay, and may end during these changes",
+            "This session may depend on MassRelay, and may end during these changes",
             format!(
-                "{order}, whether or not this session is still open\n\
+                "{order}, whether or not this session is still open. If the restarted \
+                 service does not answer, or peers that reach it now cannot reach it again, \
+                 it puts the previous one back and checks the same of that\n\
                  Reconnect afterwards. Its log: {}",
                 plan.daemon.log()
             ),
@@ -362,26 +369,30 @@ async fn confirmed(
     );
     // A session that goes away must not stop a change to the system's server half way.
     #[cfg(unix)]
-    if session.is_some() {
+    if !independent {
         // SAFETY: ignoring a signal installs no handler.
         unsafe { libc::signal(libc::SIGHUP, libc::SIG_IGN) };
     }
-    if !independent || running.is_some() {
-        // Check the SSH part before writing aliases or touching the service.
-        // A reinstall while the service is running cannot reload shared sshd.
-        if !starts_stopped {
-            set_up_host(plan.host, true)
-                .context("install can refresh SSH only without reloading the shared server while a service or remote session is active")?;
-        }
-        let installed = plan.daemon.apply()?;
-        return register(dir, &installed);
-    }
+    let _maintenance =
+        intent::lease(dir)?.context("another maintenance operation is running for this profile")?;
+    ensure!(
+        !dir.join(update::JOURNAL).try_exists()? && !install_pending(dir)?,
+        "finish pending maintenance recovery before installing"
+    );
     if !separate {
         let installed = plan.daemon.apply()?;
         return connect(dir, &installed, plan.host);
     }
+    let active = if carrier.is_some() {
+        update::access_peers(dir).await?.active
+    } else {
+        Vec::new()
+    };
+    let approval = serde_json::to_string(&ApprovedInstall { approval, active })?;
+    // Reloading the system's server ends no login outside Windows, and is undone unless the
+    // server answers again. `sudo` may have to ask here.
     #[cfg(unix)]
-    set_up_host(plan.host, false).context(
+    set_up_host(plan.host).context(
         "system SSH access to this device is not set up, so the service and aliases were left \
          as they were. Correct this and run 'massrelay install' again",
     )?;
@@ -397,16 +408,76 @@ async fn confirmed(
     Ok(())
 }
 
+/// The installed service's runtime, if the service manager runs one, as its authenticated
+/// control channel names it.
+async fn running_service(dir: &Path) -> Result<Option<Identity>> {
+    let host = update::installed_service(dir)?;
+    match host.service().state()? {
+        update::Manager::Running(pid) => {
+            let runtime = tokio::time::timeout(
+                crate::wire::RPC_TIMEOUT,
+                update::identify(&dir.join(cli::DIR_NAME)),
+            )
+            .await
+            .context("identify the running service before installing")??;
+            ensure!(
+                runtime.pid == pid,
+                "the runtime answering for this profile is not the one the service manager \
+                 runs, so the running service could not be verified. Nothing was changed"
+            );
+            Ok(Some(runtime))
+        }
+        update::Manager::Stopped => Ok(None),
+        update::Manager::Pending(state) => bail!(
+            "the service is {state}; retry once it is running normally or stopped. Nothing \
+             was changed"
+        ),
+    }
+}
+
 /// In the process an install queued: make what was confirmed, if it is still what an install
 /// would do.
 async fn finish(dir: &Path, plan: Plan, handoff: Handoff) -> Result<()> {
     let mut plan = plan;
-    // On Unix this rechecks the registration we would have to restart on rollback.
-    // On Windows a passwordless handoff must still resolve to the same keep plan.
+    // Held until this process ends, which a recovery waits for.
+    let lease = intent::lease(dir)?.context(
+        "another install or its recovery is running for this profile; nothing was changed",
+    )?;
+    ensure!(
+        !dir.join(update::JOURNAL).try_exists()?,
+        "an update is pending for this profile; run 'massrelay update' to finish recovery"
+    );
+    if let Some(earlier) = intent::load(dir, &lease)? {
+        tokio::task::block_in_place(|| {
+            settle(
+                dir,
+                &earlier,
+                &Checks {
+                    dir,
+                    peers: &earlier.peers,
+                },
+            )
+        })
+        .context(
+            "an earlier install was interrupted, and its previous service could not be put back",
+        )?;
+        intent::clear(dir, &lease)?;
+        bail!(
+            "an earlier install was interrupted; its previous service was put back and \
+             answers. Nothing else was changed. Run 'massrelay install' again"
+        );
+    }
+    // Outside Windows only a restart is handed over, and this rechecks that the registration
+    // it would put back still serves the runtime. On Windows, so does a passwordless handoff
+    // that keeps the service, or one that registers a running service again.
     #[cfg(unix)]
     let check_running = true;
     #[cfg(windows)]
-    let check_running = handoff.password.is_none();
+    let check_running = {
+        plan.daemon.stores_password(handoff.password.is_some());
+        handoff.password.is_none() || plan.daemon.found_running()
+    };
+    let mut baseline = false;
     if check_running {
         let runtime = tokio::time::timeout(
             crate::wire::RPC_TIMEOUT,
@@ -415,26 +486,83 @@ async fn finish(dir: &Path, plan: Plan, handoff: Handoff) -> Result<()> {
         .await
         .context("identify the running MassRelay service")??;
         plan.daemon.carried_by(&runtime)?;
+        baseline = true;
     }
+    let approved: ApprovedInstall = serde_json::from_str(&handoff.approval)
+        .context("read the handoff's confirmed install plan")?;
     ensure!(
-        plan.daemon.keeps(),
-        "the queued install would replace the service and MassRelay cannot verify recovery. Nothing was changed"
-    );
-    ensure!(
-        plan.approval() == handoff.approval,
+        plan.approval() == approved.approval,
         "what this install would do is no longer what was confirmed, so nothing was changed. \
          Run 'massrelay install' again"
     );
+    // The peers that reach the running service now, before anything is changed: the new
+    // service, or the previous one put back, counts only once they can reach it again. A
+    // service that was not running, or that is kept, has no access to lose.
+    let mut peers = if baseline && !plan.daemon.keeps() {
+        update::access_peers(dir).await.context(
+            "find which peers reach this device before restarting its service. Nothing was \
+             changed",
+        )?
+    } else {
+        update::Access::default()
+    };
+    peers.retain_active(approved.active);
+    let check = Checks { dir, peers: &peers };
     // Waiting for the runtime to answer blocks.
     let installed = tokio::task::block_in_place(|| {
-        plan.daemon.finish(
+        if plan.daemon.keeps() {
+            return plan.daemon.finish(
+                #[cfg(windows)]
+                handoff,
+                &|program| check.serves(program),
+            );
+        }
+        // Before the registration is touched: what it replaces, durably, and a recovery that
+        // puts that back if this process ends before it settles the change either way.
+        let intent = intent::Intent::new(plan.daemon.saved()?, peers.clone());
+        intent::record(dir, &lease, &intent)?;
+        // Only a service that ran has access to lose. A first registration that is cut short
+        // is undone by the next install from a local console.
+        let service = service::managed(dir);
+        let armed = match &service {
+            _ if !baseline => Ok(()),
+            Ok(service) => std::env::current_exe()
+                .context("find this program for recovery")
+                .and_then(|helper| update::recovery::arm_install(dir, service, &helper, &intent)),
+            Err(error) => Err(anyhow::anyhow!("{error:#}")),
+        };
+        if let Err(error) = armed {
+            return Err(also_settle(
+                error.context("arm recovery before changing the service. Nothing was changed"),
+                intent::clear(dir, &lease),
+            ));
+        }
+        let finished = plan.daemon.finish(
             #[cfg(windows)]
             handoff,
-            &|program: Option<&Path>| {
-                let host = update::installed_service(dir)?;
-                serves(host.as_ref(), program, update::Timing::default())
-            },
-        )
+            &|program| check.serves(program),
+        );
+        // A failure was undone here already, unless that failed too: the record stays until
+        // what is registered is the previous service, answering.
+        let settled = match &finished {
+            Ok(_) => Ok(()),
+            Err(_) => settle(dir, &intent, &check),
+        };
+        let disarmed = settled.and_then(|()| {
+            intent::clear(dir, &lease)?;
+            match &service {
+                Ok(service) if baseline => update::recovery::disarm_install(dir, service),
+                _ => Ok(()),
+            }
+        });
+        match (finished, disarmed) {
+            (Ok(installed), Ok(())) => Ok(installed),
+            (Ok(_), Err(error)) => Err(error.context(
+                "the new service answers, but its install record could not be closed; \
+                 recovery may put the previous service back. Run 'massrelay install' again",
+            )),
+            (Err(error), disarmed) => Err(also_settle(error, disarmed)),
+        }
     })?;
     #[cfg(unix)]
     register(dir, &installed)?;
@@ -444,6 +572,108 @@ async fn finish(dir: &Path, plan: Plan, handoff: Handoff) -> Result<()> {
     Ok(())
 }
 
+/// How a finishing or recovering process counts a service: it answers, as `program` when
+/// that is given, and the peers that reached the device before reach it again.
+struct Checks<'a> {
+    dir: &'a Path,
+    peers: &'a update::Access,
+}
+
+impl Checks<'_> {
+    fn answers(&self, program: Option<&Path>) -> Result<()> {
+        let host = update::installed_service(self.dir)?;
+        serves(host.as_ref(), program, update::Timing::default())
+    }
+
+    fn peers(&self) -> Result<()> {
+        if self.peers.is_empty() {
+            return Ok(());
+        }
+        let host = update::installed_service(self.dir)?;
+        update::verify_access(host.as_ref(), self.peers, update::Timing::default())
+            .map_err(|why| anyhow::anyhow!("peers could not reach the device: {why}"))
+    }
+
+    fn serves(&self, program: Option<&Path>) -> Result<()> {
+        self.answers(program)?;
+        self.peers()
+    }
+}
+
+/// Restore a working local service before waiting for peers to return. An absent peer
+/// keeps recovery pending while the restored service continues to serve.
+fn settle(dir: &Path, intent: &intent::Intent, check: &Checks) -> Result<()> {
+    service::restore(dir, &intent.saved, &|program| check.answers(program))?;
+    check.peers()
+}
+
+/// `error`, and what also went wrong while settling after it.
+fn also_settle(error: anyhow::Error, then: Result<()>) -> anyhow::Error {
+    match then {
+        Ok(()) => error,
+        Err(other) => error.context(format!(
+            "its install record was kept for recovery: {other:#}"
+        )),
+    }
+}
+
+/// What `recover` found.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Recovered {
+    /// No install was left unfinished.
+    Nothing,
+    /// The install, or another recovery, is still running.
+    InProgress,
+    /// The previous service is registered again, as it was enabled, and answers.
+    Restored,
+}
+
+/// Whether an install of the profile in `state_dir` left a record to recover.
+pub(crate) fn install_pending(state_dir: &Path) -> Result<bool> {
+    intent::pending(state_dir)
+}
+
+/// Undo an install whose finishing process ended before it settled the change, as a killed
+/// process or a restart leaves it: put the previous registration back, as it was enabled,
+/// and count that only once it answers and the peers recorded reach it. Can be run again.
+pub(crate) async fn recover(state_dir: &Path, recorded_digest: Option<&str>) -> Result<Recovered> {
+    let dir = ssh_install::canonical(state_dir)?;
+    let Some(lease) = intent::lease(&dir)? else {
+        return Ok(Recovered::InProgress);
+    };
+    let Some(intent) = intent::load(&dir, &lease)? else {
+        if let Ok(service) = service::managed(&dir) {
+            update::recovery::disarm_install(&dir, &service)?;
+        }
+        return Ok(Recovered::Nothing);
+    };
+    if let Some(expected) = recorded_digest {
+        ensure!(
+            intent.digest()? == expected,
+            "the interrupted install record differs from the registered recovery plan"
+        );
+    }
+    tokio::task::block_in_place(|| {
+        settle(
+            &dir,
+            &intent,
+            &Checks {
+                dir: &dir,
+                peers: &intent.peers,
+            },
+        )
+    })
+    .context(
+        "the interrupted install's previous service could not be put back; its record was kept",
+    )?;
+    intent::clear(&dir, &lease)?;
+    if let Ok(service) = service::managed(&dir) {
+        update::recovery::disarm_install(&dir, &service)?;
+    }
+    say("The interrupted install's previous service was put back and answers.");
+    Ok(Recovered::Restored)
+}
+
 /// What follows the service: this account's aliases, then system SSH.
 fn connect(
     dir: &Path,
@@ -451,7 +681,7 @@ fn connect(
     host: Result<host_ssh::InstallPlan, String>,
 ) -> Result<()> {
     register(dir, installed)?;
-    set_up_host(host, false).context(
+    set_up_host(host).context(
         "the background service is installed, but system SSH access to this device is not \
          set up. Correct this and run 'massrelay install' again",
     )
@@ -466,9 +696,8 @@ fn register(dir: &Path, installed: &Path) -> Result<()> {
     ssh_install::register(installed)
 }
 
-fn set_up_host(host: Result<host_ssh::InstallPlan, String>, retain_server: bool) -> Result<()> {
+fn set_up_host(host: Result<host_ssh::InstallPlan, String>) -> Result<()> {
     match host {
-        Ok(plan) if retain_server => plan.apply_retaining_server(),
         Ok(plan) => plan.apply(),
         Err(reason) => {
             say(format!(
@@ -504,6 +733,12 @@ pub async fn uninstall(dir: &Path, confirmation: Confirmation) -> Result<()> {
         ],
     ))?;
 
+    let _maintenance = intent::lease(&dir)?
+        .context("another maintenance operation is running for this profile")?;
+    ensure!(
+        !install_pending(&dir)? && !dir.join(update::JOURNAL).try_exists()?,
+        "finish pending maintenance recovery before uninstalling"
+    );
     // A crash can leave a control marker behind. The profile lock checks for a
     // live owner and prevents one from starting during removal.
     let profile = dir.join(cli::DIR_NAME);
@@ -515,6 +750,9 @@ pub async fn uninstall(dir: &Path, confirmation: Confirmation) -> Result<()> {
     } else {
         None
     };
+    if let Ok(service) = service::managed(&dir) {
+        update::recovery::remove(&dir, &service)?;
+    }
     daemon.apply().context(
         "the background service was not removed, so its SSH setup was left in place. Correct \
          this and run 'massrelay uninstall' again",
@@ -635,6 +873,68 @@ mod tests {
         let mut unread = input.as_bytes();
         let result = confirm("changes", yes, terminal, &mut unread, &mut Vec::new());
         (result.is_ok(), unread.len())
+    }
+
+    #[test]
+    fn a_restart_or_a_server_restart_that_could_end_the_session_is_handed_over() {
+        let local = Asked {
+            independent: true,
+            carried_ssh: None,
+            carrier: false,
+            kept: false,
+            host: true,
+        };
+        let shell = Asked {
+            independent: false,
+            carried_ssh: Some(false),
+            carrier: true,
+            kept: true,
+            ..local
+        };
+        let login = Asked {
+            carried_ssh: Some(true),
+            ..shell
+        };
+        // A remote session whose carrier cannot be told, such as one in a multiplexer.
+        let unknown = Asked {
+            carried_ssh: None,
+            ..shell
+        };
+        for windows in [false, true] {
+            // A local console makes every change itself, as does any session that the
+            // changes cannot end.
+            assert!(!handed_over(local, windows));
+            assert!(!handed_over(shell, windows));
+            assert!(!handed_over(
+                Asked {
+                    host: false,
+                    ..login
+                },
+                windows
+            ));
+            // A restart of the service that carries, or may carry, the session.
+            for session in [shell, login, unknown] {
+                assert!(handed_over(
+                    Asked {
+                        kept: false,
+                        ..session
+                    },
+                    windows
+                ));
+            }
+        }
+        // Reloading the server ends no login outside Windows, where restarting it does.
+        for session in [
+            login,
+            unknown,
+            Asked {
+                carrier: false,
+                ..unknown
+            },
+        ] {
+            assert!(!handed_over(session, false));
+            assert!(handed_over(session, true));
+        }
     }
 
     #[test]

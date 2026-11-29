@@ -6,7 +6,8 @@
 #
 # Run under a disposable OS account, since install writes to its OpenSSH configuration.
 # The fixture removes its state, executable, and systemd unit on exit. It exercises the
-# exchange, the manager's restart policy and rollback with a real runtime and manager.
+# exchange, the manager's restart policy and rollback with a real runtime and manager, then an
+# install from a shell of the service, which a detached unit has to finish.
 set -eu
 
 fail() {
@@ -30,11 +31,13 @@ root=$(cd "$root" && pwd -P)
 state="$root/state"
 bin="$root/bin"
 units="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
-unit="massrelay-client-$(printf '%s' "$state" | sha256sum | cut -d ' ' -f 1).service"
+profile_id=$(printf '%s' "$state" | sha256sum | cut -d ' ' -f 1)
+unit="massrelay-client-$profile_id.service"
+recovery="massrelay-recover-$profile_id.service"
 
 cleanup() {
-    systemctl --user disable --now "$unit" >/dev/null 2>&1 || true
-    rm -f "$units/$unit"
+    systemctl --user disable --now "$recovery" "$unit" >/dev/null 2>&1 || true
+    rm -f "$units/$unit" "$units/$recovery"
     systemctl --user daemon-reload >/dev/null 2>&1 || true
     systemctl --user reset-failed "$unit" >/dev/null 2>&1 || true
     rm -rf "$root"
@@ -58,3 +61,45 @@ MASSRELAY_ACCEPTANCE_STATE_DIR="$state" MASSRELAY_ACCEPTANCE_PROGRAM="$bin/massr
     cargo test --locked --offline a_disposable_systemd_service_is_updated_and_reverted \
     -- --ignored --nocapture --test-threads=1
 printf '%s\n' 'Updater acceptance against systemd passed.'
+
+# Install from a shell of the running service, as a peer's builtin shell is: a copy of the
+# program elsewhere needs the service restarted onto it, which ends that shell. The install
+# hands the restart to a detached unit, which has to find the new service serving before it
+# counts it, and could otherwise put the previous one back.
+before=$(systemctl --user show --property=MainPID --value "$unit")
+[ "${before:-0}" -gt 0 ] || fail "The service is not running before the carried install."
+next="$root/next"
+mkdir -m 755 "$next"
+install -m 755 "$binary" "$next/massrelay"
+finisher=$(printf '%s' "$unit" | sed 's/^massrelay-client/massrelay-install/')
+said=$(MASSRELAY_SHELL_HOST=$before "$next/massrelay" --state-dir "$state" install --yes 2>&1) ||
+    fail "The carried install was refused: $said"
+case $said in
+*Queued.*) ;;
+*) fail "The carried install was not handed over: $said" ;;
+esac
+deadline=$(($(date +%s) + 180))
+until journalctl --user -u "$finisher" --no-pager 2>/dev/null |
+    grep -q 'MassRelay installation finished\.'; do
+    [ "$(date +%s)" -lt "$deadline" ] ||
+        fail "The detached install did not finish: $(journalctl --user -u "$finisher" --no-pager 2>&1 | tail -n 40)"
+    sleep 1
+done
+after=$(systemctl --user show --property=MainPID --value "$unit")
+[ "${after:-0}" -gt 0 ] && [ "$after" != "$before" ] ||
+    fail "The detached install did not restart the service ($before, then $after)."
+systemctl --user show --property=ExecStart --value "$unit" | grep -qF "$next/massrelay" ||
+    fail "The restarted service does not run $next/massrelay."
+grep -qF "$next/massrelay" "$units/$unit" || fail "The unit does not name $next/massrelay."
+"$next/massrelay" --state-dir "$state" status >/dev/null ||
+    fail "The restarted runtime does not answer."
+
+# A command that sets the finishing process's variable itself is not that process: only the
+# unit the install started may act on an approval, so this changes nothing.
+if MASSRELAY_QUEUED_INSTALL=forged "$bin/massrelay" --state-dir "$state" install --yes >/dev/null 2>&1; then
+    fail "An install acted on an approval it was not handed."
+fi
+[ "$(systemctl --user show --property=MainPID --value "$unit")" = "$after" ] ||
+    fail "A forged approval restarted the service."
+grep -qF "$next/massrelay" "$units/$unit" || fail "A forged approval rewrote the unit."
+printf '%s\n' 'Carried install against systemd passed.'

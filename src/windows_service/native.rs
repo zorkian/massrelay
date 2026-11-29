@@ -91,7 +91,9 @@ use crate::{
     update::say,
 };
 
+mod candidate;
 mod queued_update;
+mod recovery;
 pub mod ssh_files;
 
 pub use queued_update::{handoff, wait_for_activation};
@@ -254,7 +256,19 @@ impl super::InstallPlan {
             None => None,
         };
         let current = installer::is_this_program(runtime, Path::new(&prepared.binary));
-        self.consider(runtime, service, current)
+        // Putting the registration back after a failed restart starts what it names, which
+        // has to be the program the carrying runtime runs, still in place.
+        let restorable = prepared.previous.as_ref().is_some_and(|(config, _)| {
+            runtime
+                .executable
+                .as_deref()
+                .map(Path::new)
+                .filter(|program| program.is_file())
+                .and_then(|program| program.canonicalize().ok())
+                .and_then(|program| super::plain(&program).ok())
+                .is_some_and(|program| super::starts_program(&config.command, &program))
+        });
+        self.consider(runtime, service, current, restorable)
     }
 
     /// Register and start the service, if what an install would replace and do is still as it
@@ -483,6 +497,66 @@ fn register(
     Ok(dir.into())
 }
 
+/// Put back the registration `saved` records for the profile in `dir`, with its start type,
+/// and start it again if it ran, counting that only once `serves` finds it answering. A
+/// previous registration that is in place and answers already is left running; a service the
+/// install registered anew is removed. The account stays as it is, with the password Windows
+/// holds for it, which the install verified. Refuses a registration that is neither the one
+/// replaced nor the one written, or one of another account.
+pub fn restore(
+    dir: &Path,
+    saved: &super::Saved,
+    serves: &dyn Fn(Option<&Path>) -> Result<()>,
+) -> Result<()> {
+    let dir = dir
+        .canonicalize()
+        .context("resolve the device state directory")?;
+    let dir = super::plain(&dir)?;
+    let name = super::service_name(&dir);
+    ensure!(
+        dir == saved.dir && name == saved.name,
+        "the install record names another service than this profile's; it was left as it is"
+    );
+    let account = Account::current()?;
+    let manager = manager(SC_MANAGER_CONNECT)?;
+    let Some(service) = open(&manager, &wide(&name)?, SERVICE_ALL_ACCESS)? else {
+        ensure!(
+            saved.previous.is_none(),
+            "the service {name} that the interrupted install reconfigured is no longer \
+             registered; nothing was changed"
+        );
+        return Ok(());
+    };
+    let found = config(&service)?;
+    ensure!(
+        super::is_profile_service(&found.command, &dir, &name)
+            && service_account_sid(&found.account)? == account.sid,
+        "the service {name} no longer runs this profile as this account; it was left as it is"
+    );
+    let previous = saved.found_previous(&found.command, found.start)?;
+    let Some((command, kind)) = &saved.previous else {
+        stop(&service)?;
+        // SAFETY: the handle is an open service handle with delete access.
+        ensure!(
+            unsafe { DeleteService(service.0) } != 0,
+            "remove the service the interrupted install registered: {}",
+            io::Error::last_os_error()
+        );
+        return Ok(());
+    };
+    if previous && saved.running && serves(None).is_ok() {
+        return Ok(());
+    }
+    reconfigure(&service, *kind, &wide(command)?, None)?;
+    // The replacement may be running: only a restart takes up what was restored.
+    stop(&service)?;
+    if saved.running {
+        start(&service)?;
+        serves(None).context("the restored service did not come up")?;
+    }
+    Ok(())
+}
+
 pub fn control(dir: &Path, action: ServiceAction) -> Result<()> {
     let dir = dir
         .canonicalize()
@@ -677,6 +751,23 @@ impl Managed {
 }
 
 impl crate::update::Service for Managed {
+    fn rollback_controllable(&self) -> Result<()> {
+        Managed::rollback_controllable(self)
+    }
+
+    fn candidate_pid(&self) -> Result<Option<u32>> {
+        let status = process_status(&self.open(SERVICE_QUERY_STATUS)?)?;
+        Ok((status.dwProcessId != 0).then_some(status.dwProcessId))
+    }
+
+    fn failed_candidate_identity(&self, pid: u32) -> Result<String> {
+        Managed::failed_candidate_identity(self, pid)
+    }
+
+    fn stop_failed_candidate_stamped(&self, program: &Path, stamp: &str) -> Result<()> {
+        Managed::stop_failed_candidate_stamped(self, program, stamp)
+    }
+
     fn label(&self) -> String {
         self.name.clone()
     }
@@ -702,6 +793,38 @@ impl crate::update::Service for Managed {
     /// A path the update writes beside or runs gets the check the install gives the program:
     /// only this account and administrators may modify it or any directory above it. It must
     /// also be reached without a reparse point, so that what is checked is what is used.
+    fn recovery_directory(&self, prepare: bool) -> Result<Option<PathBuf>> {
+        if prepare {
+            self.recovery_dir().map(Some)
+        } else {
+            self.configured_recovery_dir().map(Some)
+        }
+    }
+
+    fn seal_recovery_file(&self, path: &Path) -> Result<()> {
+        Managed::seal_recovery_file(self, path)
+    }
+
+    fn arm_recovery(&self, helper: &Path, intent: &Path) -> Result<()> {
+        Managed::arm_recovery(self, helper, intent)
+    }
+
+    fn verify_recovery_worker(&self) -> Result<()> {
+        Managed::verify_recovery_worker(self)
+    }
+
+    fn disarm_recovery(&self) -> Result<()> {
+        Managed::disarm_recovery(self)
+    }
+
+    fn remove_recovery(&self, helper: &Path, intent: &Path) -> Result<()> {
+        Managed::remove_recovery(self, helper, intent)
+    }
+
+    fn update_in_progress(&self) -> Result<bool> {
+        update_queued(Path::new(&self.dir))
+    }
+
     fn trusts(&self, path: &Path) -> Result<()> {
         for part in path.ancestors() {
             // A drive's root has no entry of its own to be a reparse point.
@@ -1927,6 +2050,7 @@ mod service_fixture {
         io::{AsyncReadExt, AsyncWriteExt},
         time::timeout,
     };
+    use windows_sys::Win32::System::JobObjects::IsProcessInJob;
 
     /// Typed into PowerShell, which inspects its own token and exits with what it found: 32,
     /// plus 1 if it is an administrator, 2 at medium integrity, 4 at high integrity and 8 if
@@ -1998,8 +2122,10 @@ mod service_fixture {
         /// The installed program, and the process of the service installed with it.
         program: PathBuf,
         service_process: u32,
-        /// The explicitly configured shell, which can be kept without a restart.
+        /// The explicitly configured shell, which the second install replaces with the default.
         other_shell: PathBuf,
+        /// A pipe that gives the account's password to this account alone.
+        password_pipe: String,
     }
 
     #[test]
@@ -2017,8 +2143,32 @@ mod service_fixture {
         })
     }
 
-    /// A carried shell can keep the running service, and refuses changes that could strand it.
+    /// Install from a shell made as the service makes a peer's: first, marked as the installed
+    /// service's own, with nothing to change, which keeps it. Then, with that mark gone as a
+    /// peer can remove it, registering the default shell. The session can still be told to
+    /// be remote, so the restart goes to a detached process, which has to verify the new
+    /// service and could put the old one back. That shell is ended as soon as the install
+    /// says it is queued.
     async fn install_from_a_shell(hosted: &Hosted) -> Result<()> {
+        // This probe, like the installed service, is started by the service manager. Looked
+        // at independently of what it tests: no job object holds it, so none can excuse a
+        // handoff that fails.
+        let mut member = 0;
+        // SAFETY: the pseudo-handle of this process is always valid; a null job asks about
+        // any job.
+        ensure!(
+            unsafe { IsProcessInJob(GetCurrentProcess(), null_mut(), &mut member) } != 0,
+            "check this process's job membership: {}",
+            io::Error::last_os_error()
+        );
+        ensure!(member == 0, "the probe service runs in a job object");
+
+        let mut password = String::new();
+        let mut pipe = File::open(format!(r"\\.\pipe\{}", hosted.password_pipe))
+            .context("open the password pipe")?;
+        io::Read::read_to_string(&mut pipe, &mut password)?;
+        ensure!(!password.is_empty(), "no password was given");
+
         let shell = PathBuf::from(powershell()?);
         let mut pty = Pty::spawn_with_privilege(250, 50, Some(&shell), Arc::new(()), true)
             .context("start a shell")?;
@@ -2040,29 +2190,27 @@ mod service_fixture {
                 hosted.other_shell.display()
             );
             writer.write_all(unchanged.as_bytes()).await?;
-            shown(&mut reader, &mut output, "EXIT0.").await?;
+            shown(&mut reader, &mut output, "EXIT0.", true).await?;
             ensure!(
                 screen(&output).contains("KeptMassRelay-"),
                 "the unchanged service was not kept"
             );
-            writer
-                .write_all(b"Remove-Item Env:MASSRELAY_SHELL_HOST\r")
-                .await?;
-
-            let command = format!("{install} --yes");
-            output.clear();
-            writer
-                .write_all(format!("{command}; \"RECONFIGURE-$LASTEXITCODE.\"\r").as_bytes())
-                .await?;
-            shown(&mut reader, &mut output, "RECONFIGURE-1.").await?;
-            ensure!(
-                screen(&output).contains("Nothingwaschanged"),
-                "{command} did not report an unchanged service"
-            );
             ensure!(
                 crate::update::Service::state(&managed(&hosted.state)?)?
                     == crate::update::Manager::Running(hosted.service_process),
-                "{command} changed the running service"
+                "keeping the service changed it"
+            );
+
+            let replacing = format!("Remove-Item Env:{}\r{install}\r", crate::private::HOST_ENV);
+            writer.write_all(replacing.as_bytes()).await?;
+            shown(&mut reader, &mut output, "Proceed?[y/N]", true).await?;
+            writer.write_all(b"y\r").await?;
+            shown(&mut reader, &mut output, "Passwordfor", true).await?;
+            writer.write_all(format!("{password}\r").as_bytes()).await?;
+            shown(&mut reader, &mut output, "Queued.", false).await?;
+            ensure!(
+                !screen(&output).contains(&password),
+                "the shell showed the password"
             );
         }
         // The session ends here, with whatever still runs on its console.
@@ -2076,6 +2224,7 @@ mod service_fixture {
         reader: &mut (impl AsyncReadExt + Unpin),
         output: &mut Vec<u8>,
         wanted: &str,
+        show_transcript: bool,
     ) -> Result<()> {
         let read = timeout(Duration::from_secs(120), async {
             let mut chunk = [0u8; 4096];
@@ -2090,6 +2239,9 @@ mod service_fixture {
         read.map_err(|_| anyhow!("it was not shown in 120 seconds"))
             .flatten()
             .with_context(|| {
+                if !show_transcript {
+                    return format!("waiting for {wanted:?} after entering the password");
+                }
                 let end = &output[output.len().saturating_sub(4096)..];
                 format!(
                     "waiting for {wanted:?}; the output ends {:?}",

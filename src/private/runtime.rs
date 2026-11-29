@@ -97,6 +97,16 @@
 //! installed by then; under the Windows service manager it ends cleanly, and
 //! the updater starts the service.
 //!
+//! `Witness` gives an update the evidence that it may keep a replacement. The update asks the
+//! replacement, and on its connection the runtime asks each named paired peer to open a
+//! shell back (`super::service`, "Call back"). It also watches for any shell or SSH tunnel
+//! from those peers that reaches its backend, whether it comes from the callback or from a
+//! person reconnecting with an older release. The first such session is the answer. A
+//! failed callback is reported and the watch goes on, so a peer that predates callbacks can
+//! still answer by reconnecting. Ping, ports and SSH host lookups never count. Nothing here
+//! times out: the updater decides how long to wait, and closing the connection ends the
+//! callbacks and the watch. A runtime that predates `Witness` drops the connection.
+//!
 //! # Stop
 //!
 //! `stop` first moves the owner to stopping (`Node::retire_all`, under the
@@ -291,6 +301,13 @@ pub enum ControlRequest {
         client: SocketAddrV4,
         server: SocketAddrV4,
     },
+    /// Wait for a session from one of these paired peers (keys or pinned aliases) to
+    /// reach its backend on this runtime, after asking each to call back. Replies are
+    /// `WitnessProgress` for each failed callback or unknown peer, then `Witnessed`. A
+    /// runtime that predates it drops the connection.
+    Witness {
+        peers: Vec<String>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -376,7 +393,21 @@ pub enum ControlReply {
         alias: String,
     },
     Update(UpdateReply),
+    /// A callback to `peer` failed, or `peer` names no paired peer. The watch goes on.
+    WitnessProgress {
+        peer: String,
+        error: String,
+    },
+    Witnessed(Evidence),
     Error(String),
+}
+
+/// A session from a paired peer that reached its backend on the answering runtime.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Evidence {
+    /// The peer's endpoint key, in hex.
+    pub peer: String,
+    pub arrival: super::service::Arrival,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -592,6 +623,8 @@ struct Shared<M: Mailbox> {
     addresses: Addresses,
     last_sync: Mutex<Option<String>>,
     hold_lease: Duration,
+    /// Qualification reported to an older updater during the first switch.
+    legacy_upgrade: Option<watch::Receiver<Option<bool>>>,
     /// Signalled when an update retired this runtime.
     retired: Arc<tokio::sync::Notify>,
     /// Signalled when this device's peers may have changed.
@@ -652,6 +685,7 @@ impl<M: Mailbox + Send + Sync + 'static> Runtime<M> {
         let log = Arc::new(DeviceLog::open(&log_file).map_err(|e| local(&e))?);
         let node = Node::with_log(device, owner, config.shell, log.clone())?;
         node.check_endpoint(&endpoint)?;
+        node.set_dialer((endpoint.clone(), config.addresses.clone()));
         let (listener, marker) = local::listen_on(&config.dir, &CONTROL)
             .await
             .map_err(|e| local(&e))?;
@@ -661,12 +695,21 @@ impl<M: Mailbox + Send + Sync + 'static> Runtime<M> {
         audit::observe(&node, true);
         let (stop, stopping) = watch::channel(false);
         let retired = Arc::new(tokio::sync::Notify::new());
+        let peers = crate::update::legacy_upgrade_peers(&config.dir, &hex(&node.endpoint_key()));
+        let (trial, legacy_upgrade) = match peers {
+            Some(peers) => {
+                let (send, receive) = watch::channel(None);
+                (Some((peers, send)), Some(receive))
+            }
+            None => (None, None),
+        };
         let shared = Arc::new(Shared {
             node,
             endpoint,
             addresses: config.addresses,
             last_sync: Mutex::new(None),
             hold_lease: config.hold_lease,
+            legacy_upgrade,
             retired: retired.clone(),
             peers_changed: Arc::default(),
         });
@@ -709,6 +752,20 @@ impl<M: Mailbox + Send + Sync + 'static> Runtime<M> {
             }
         };
         tasks.push(("control", tokio::spawn(control)));
+        if let Some((peers, result)) = trial {
+            let (profile, stop) = (config.dir.clone(), stopped(stopping.clone()));
+            tasks.push((
+                "update verification",
+                tokio::spawn(async move {
+                    tokio::select! {
+                        _ = stop => {}
+                        passed = crate::update::qualify_legacy_upgrade(&profile, &peers) => {
+                            let _ = result.send(Some(passed));
+                        }
+                    }
+                }),
+            ));
+        }
 
         if let Some(every) = config.sync_every {
             let (shared, stopping) = (shared.clone(), stopping.clone());
@@ -783,6 +840,14 @@ impl<M: Mailbox + Send + Sync + 'static> Runtime<M> {
     /// The event log file.
     pub fn log_file(&self) -> Option<&Path> {
         self.log.path()
+    }
+
+    /// Serve peers' callback requests as a release before them does.
+    #[cfg(test)]
+    pub fn predate_callbacks(&self) {
+        if let Some(shared) = &self.shared {
+            shared.node.predate_callbacks();
+        }
     }
 
     pub fn live_sessions(&self) -> usize {
@@ -1054,8 +1119,23 @@ async fn serve_control<M: Mailbox + Send + Sync + 'static>(
         }
         ControlRequest::Update(UpdateRequest::Identify) => {
             audit("allowed", None);
-            let reply = identity(&shared).map_or(UpdateReply::Retired, UpdateReply::Identity);
-            let reply = ControlReply::Update(reply);
+            let reply = match shared.legacy_upgrade.as_ref().map(|value| *value.borrow()) {
+                Some(None) => ControlReply::Error(
+                    "verifying that a peer can reconnect after the update".into(),
+                ),
+                legacy => {
+                    let reply = identity(&shared).map_or(UpdateReply::Retired, |mut id| {
+                        if legacy == Some(Some(false)) {
+                            // 0.5.x treats a version mismatch as a rejected replacement
+                            // that can still accept an idle retirement. Its Hold reports
+                            // the true identity and remains available for safe rollback.
+                            id.version = "replacement could not verify peer access".into();
+                        }
+                        UpdateReply::Identity(id)
+                    });
+                    ControlReply::Update(reply)
+                }
+            };
             wire::send(&mut socket, reply).await
         }
         ControlRequest::SshTunnel { client, server } => {
@@ -1064,6 +1144,15 @@ async fn serve_control<M: Mailbox + Send + Sync + 'static>(
             wire::send(&mut socket, ControlReply::SshTunnel(host)).await
         }
         ControlRequest::Update(UpdateRequest::Hold) => hold_admission(&shared, socket).await,
+        ControlRequest::Witness { peers } => {
+            let outcome = witness_peers(&shared, socket, &peers).await;
+            match &outcome {
+                Ok(true) => audit("allowed", None),
+                Ok(false) => audit("failed", Some("local_client_closed")),
+                Err(_) => audit("failed", Some("witness_failed")),
+            }
+            outcome.map(|_| ())
+        }
         ControlRequest::Update(UpdateRequest::Commit) => {
             audit("denied", Some("command_rejected"));
             let reply = ControlReply::Error("a commit follows a hold on its connection".into());
@@ -1190,7 +1279,8 @@ fn manage<M: Mailbox + Send + Sync + 'static>(
             | ControlRequest::Connect { .. }
             | ControlRequest::Expose { .. }
             | ControlRequest::Update(_)
-            | ControlRequest::SshTunnel { .. } => {
+            | ControlRequest::SshTunnel { .. }
+            | ControlRequest::Witness { .. } => {
                 return Err("not a management command".into());
             }
         })
@@ -1347,6 +1437,75 @@ async fn hold_exposure<M: Mailbox + Send + Sync + 'static>(
     // The command may already be gone.
     let _ = timeout(wire::RPC_TIMEOUT, wire::send(&mut socket, reply)).await;
     Ok(())
+}
+
+/// Serve `Witness` on `socket` (see the module docs). `Ok(true)` once evidence was sent,
+/// `Ok(false)` when the command left first.
+async fn witness_peers<M: Mailbox + Send + Sync + 'static>(
+    shared: &Shared<M>,
+    socket: TcpStream,
+    selectors: &[String],
+) -> Result<bool> {
+    let (mut rx, mut tx) = socket.into_split();
+    let state = match shared.node.pairing_state() {
+        Ok(state) => state,
+        Err(e) => {
+            wire::send(&mut tx, ControlReply::Error(format!("{e:?}"))).await?;
+            bail!("could not read the pairing state");
+        }
+    };
+    let mut keys = std::collections::BTreeSet::new();
+    let mut unknown = Vec::new();
+    for selector in selectors {
+        match state.resolve_selector(selector) {
+            Ok(key) => {
+                keys.insert(key);
+            }
+            Err(error) => unknown.push((selector.clone(), error)),
+        }
+    }
+    if keys.is_empty() {
+        let reply = ControlReply::Error("no paired peer to witness this device".into());
+        wire::send(&mut tx, reply).await?;
+        bail!("no peer to witness");
+    }
+    // Watch before asking, so that no callback's shell can arrive unseen.
+    let mut watch = shared.node.watch_arrivals(keys.clone());
+    for (peer, error) in unknown {
+        wire::send(&mut tx, ControlReply::WitnessProgress { peer, error }).await?;
+    }
+    let mut callbacks = JoinSet::new();
+    for key in keys {
+        let addr = peer_address(&shared.addresses, &key);
+        let (node, endpoint) = (shared.node.clone(), shared.endpoint.clone());
+        callbacks.spawn(async move {
+            let result = match addr {
+                Ok(addr) => node.request_callback(&endpoint, addr).await,
+                Err(e) => Err(e.to_string()),
+            };
+            audit::observe(&node, false);
+            (key, result)
+        });
+    }
+    // Dropping `callbacks` aborts what is still in flight, and dropping `watch` stops it.
+    let mut byte = [0];
+    loop {
+        tokio::select! {
+            biased;
+            _ = rx.read(&mut byte) => return Ok(false),
+            (peer, arrival) = watch.arrived() => {
+                let evidence = Evidence { peer: hex(&peer), arrival };
+                wire::send(&mut tx, ControlReply::Witnessed(evidence)).await?;
+                return Ok(true);
+            }
+            Some(done) = callbacks.join_next(), if !callbacks.is_empty() => {
+                if let Ok((key, Err(error))) = done {
+                    let reply = ControlReply::WitnessProgress { peer: hex(&key), error };
+                    wire::send(&mut tx, reply).await?;
+                }
+            }
+        }
+    }
 }
 
 /// The address to dial for `key`, which must name exactly that endpoint.
@@ -1685,6 +1844,32 @@ pub async fn request(dir: &Path, request: ControlRequest) -> Result<(TcpStream, 
     })
     .await
     .context("local request timed out")?
+}
+
+/// Wait until a session from one of `peers` reaches its backend on `profile`'s runtime,
+/// after asking each to call back (`ControlRequest::Witness`). Failed callbacks do not end
+/// the wait, and nothing times it out: the caller bounds it, and dropping the future ends
+/// the callbacks and the watch. An error means the runtime refused or predates the request.
+pub async fn witness(profile: &Path, peers: Vec<String>) -> Result<Evidence> {
+    let mut socket = timeout(wire::RPC_TIMEOUT * 3, async {
+        let mut socket = local::connect_on(profile, &CONTROL).await?;
+        wire::send(&mut socket, ControlRequest::Witness { peers }).await?;
+        anyhow::Ok(socket)
+    })
+    .await
+    .context("local request timed out")??;
+    // The first reply may be the evidence itself, so no reply is timed.
+    loop {
+        let reply: ControlReply = wire::recv(&mut socket)
+            .await
+            .context("the runtime ended the witness request")?;
+        match reply {
+            ControlReply::Witnessed(evidence) => return Ok(evidence),
+            ControlReply::WitnessProgress { .. } => {}
+            ControlReply::Error(e) => bail!("{e}"),
+            other => bail!("unexpected reply to a witness request: {other:?}"),
+        }
+    }
 }
 
 /// Whether this process runs in an SSH login that `profile`'s runtime carries, so that

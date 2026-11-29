@@ -89,6 +89,11 @@ struct State {
     redefined: bool,
     /// A program of this version starts but never answers control.
     mute: Option<String>,
+    /// When this manager can stop a confirmed candidate after it fails to answer.
+    recovers_mute: bool,
+    aborted_candidates: Vec<u32>,
+    /// Versions that can accept a new authorized peer session.
+    peer_versions: Vec<String>,
     /// Sessions a runtime of this version has as soon as it starts.
     busy: Option<(String, usize)>,
     before_start: Option<Hook>,
@@ -233,6 +238,45 @@ impl Service for Fake {
         self.replaces_running
     }
 
+    fn failed_candidate_identity(&self, pid: u32) -> Result<String> {
+        let state = self.state.lock().unwrap();
+        ensure!(
+            state.recovers_mute,
+            "the manager cannot end the failed startup"
+        );
+        ensure!(
+            state
+                .running
+                .as_ref()
+                .is_some_and(|process| process.pid == pid),
+            "wrong process"
+        );
+        Ok(format!("{pid}/{}", state.pids))
+    }
+
+    fn stop_failed_candidate_stamped(&self, program: &Path, stamp: &str) -> Result<()> {
+        let (pid, generation) = stamp.split_once('/').context("invalid process stamp")?;
+        let pid: u32 = pid.parse()?;
+        let generation: u32 = generation.parse()?;
+        let mut state = self.state.lock().unwrap();
+        ensure!(generation == state.pids, "different process generation");
+        ensure!(
+            state.recovers_mute,
+            "the manager cannot end the failed startup"
+        );
+        ensure!(
+            !state.redefined
+                && program == self.installed
+                && state.running.as_ref().is_some_and(|running| {
+                    running.pid == pid && !running.answers && running.sessions == 0
+                }),
+            "the failed process no longer matches"
+        );
+        state.running = None;
+        state.aborted_candidates.push(pid);
+        Ok(())
+    }
+
     fn state(&self) -> Result<Manager> {
         let mut state = self.state.lock().unwrap();
         if state.pending_left > 0 {
@@ -320,6 +364,15 @@ impl Host for Fake {
 
     fn released(&self) -> bool {
         self.state.lock().unwrap().running.is_none()
+    }
+
+    fn reaches_peer(&self, peers: &Access, _: Timing) -> bool {
+        let state = self.state.lock().unwrap();
+        peers == &Access::one("paired-peer")
+            && state
+                .running
+                .as_ref()
+                .is_some_and(|process| state.peer_versions.contains(&process.version))
     }
 }
 
@@ -430,6 +483,9 @@ pub(crate) fn prepare(
         candidate_version: candidate_version.into(),
         candidate_sha256: sha256_file(&staging.candidate()).unwrap(),
         endpoint: endpoint.into(),
+        failed_candidate: None,
+        witnesses: Access::default(),
+        retired_pid: None,
     };
     journal.record(&state_dir, Phase::Armed).unwrap();
     Prepared {
@@ -909,6 +965,167 @@ fn a_reversal_waits_for_the_new_programs_sessions_and_stays_pending_if_abandoned
     assert_eq!(running(&host).as_deref(), Some("1.0.0"));
     assert_nothing_was_ended(&host);
     assert_eq!(kept(root.path()), (false, false));
+}
+
+#[test]
+fn a_locally_healthy_candidate_without_peer_access_is_rolled_back() {
+    let mut prepared = prepare("1.0.0", "2.0.0", "1.0.0", "2.0.0", "device");
+    prepared.journal.witnesses = Access::one("paired-peer");
+    let host = fake(&prepared);
+    host.state.lock().unwrap().peer_versions = vec!["1.0.0".into()];
+    let (outcome, root) = update(&host, prepared, &Patient);
+    assert!(matches!(&outcome, Outcome::RolledBack(_)), "{outcome:?}");
+    assert_eq!(installed(&host), "1.0.0");
+    assert_eq!(running(&host).as_deref(), Some("1.0.0"));
+    assert_eq!(kept(root.path()), (false, false));
+    assert_nothing_was_ended(&host);
+}
+
+#[test]
+fn interrupted_updates_cannot_finalize_a_candidate_by_local_health_alone() {
+    let mut prepared = prepare("1.0.0", "2.0.0", "1.0.0", "2.0.0", "device");
+    prepared.journal.witnesses = Access::one("paired-peer");
+    prepared
+        .journal
+        .record(&prepared.state_dir, Phase::Switching)
+        .unwrap();
+    let host = fake(&prepared);
+    let state = &host.state;
+    prepared
+        .staging
+        .place(
+            &prepared.staging.candidate(),
+            &prepared.journal.candidate_sha256,
+            &prepared.installed,
+        )
+        .unwrap();
+    {
+        let mut state = state.lock().unwrap();
+        state.replaced(0);
+        state.peer_versions = vec!["1.0.0".into()];
+    }
+    assert_eq!(running(&host).as_deref(), Some("2.0.0"));
+    drop(prepared.staging);
+    assert!(
+        recovered(&host, &prepared.state_dir)
+            .unwrap()
+            .contains("restored")
+    );
+    assert_eq!(running(&host).as_deref(), Some("1.0.0"));
+    assert_eq!(kept(prepared.root.path()), (false, false));
+}
+
+#[test]
+fn a_hung_replacement_is_stopped_and_the_saved_runtime_returns() {
+    for in_place in [true, false] {
+        let prepared = prepare("1.0.0", "2.0.0", "1.0.0", "2.0.0", "device");
+        let host = service(&prepared, in_place, in_place);
+        let original_pid = host.state.lock().unwrap().running.as_ref().unwrap().pid;
+        {
+            let mut state = host.state.lock().unwrap();
+            state.mute = Some("2.0.0".into());
+            state.recovers_mute = true;
+        }
+        let (outcome, root) = update(&host, prepared, &Patient);
+        assert!(matches!(&outcome, Outcome::RolledBack(_)), "{outcome:?}");
+        assert_eq!(installed(&host), "1.0.0");
+        assert_eq!(running(&host).as_deref(), Some("1.0.0"));
+        assert_eq!(kept(root.path()), (false, false));
+        let state = host.state.lock().unwrap();
+        assert_eq!(state.retired, [(original_pid, 0)]);
+        assert_eq!(state.aborted_candidates, [original_pid + 1]);
+    }
+}
+
+#[test]
+fn recovery_leaves_an_unresponsive_original_running_after_a_partial_switch() {
+    let mut prepared = prepare("1.0.0", "2.0.0", "1.0.0", "2.0.0", "device");
+    let host = fake(&prepared);
+    {
+        let mut state = host.state.lock().unwrap();
+        state.recovers_mute = true;
+        let running = state.running.as_mut().unwrap();
+        running.answers = false;
+        prepared.journal.retired_pid = Some(running.pid);
+    }
+    prepared
+        .journal
+        .record(&prepared.state_dir, Phase::Switching)
+        .unwrap();
+    prepared
+        .staging
+        .place(
+            &prepared.staging.candidate(),
+            &prepared.journal.candidate_sha256,
+            &prepared.installed,
+        )
+        .unwrap();
+    drop(prepared.staging);
+    assert!(recovered(&host, &prepared.state_dir).is_err());
+    assert_eq!(installed(&host), "1.0.0");
+    assert_eq!(running(&host).as_deref(), Some("1.0.0"));
+    let state = host.state.lock().unwrap();
+    assert!(state.retired.is_empty());
+    assert!(state.aborted_candidates.is_empty());
+    assert_eq!(kept(prepared.root.path()), (true, true));
+}
+
+#[test]
+fn recovery_after_restoring_bytes_targets_only_the_recorded_incarnation() {
+    for reuse_pid in [false, true] {
+        let mut prepared = prepare("1.0.0", "2.0.0", "1.0.0", "2.0.0", "device");
+        let host = fake(&prepared);
+        let old_pid = host.state.lock().unwrap().running.as_ref().unwrap().pid;
+        prepared
+            .staging
+            .place(
+                &prepared.staging.candidate(),
+                &prepared.journal.candidate_sha256,
+                &prepared.installed,
+            )
+            .unwrap();
+        let candidate_pid = {
+            let mut state = host.state.lock().unwrap();
+            state.replaced(0);
+            state.recovers_mute = true;
+            let running = state.running.as_mut().unwrap();
+            running.answers = false;
+            running.pid
+        };
+        prepared.journal.retired_pid = Some(old_pid);
+        prepared.journal.failed_candidate =
+            Some(host.failed_candidate_identity(candidate_pid).unwrap());
+        prepared
+            .journal
+            .record(&prepared.state_dir, Phase::Switching)
+            .unwrap();
+        // Simulate the worker dying after installing the rollback bytes but
+        // before signaling the failed process.
+        prepared
+            .staging
+            .place(
+                &prepared.staging.previous(),
+                &prepared.journal.previous_sha256,
+                &prepared.installed,
+            )
+            .unwrap();
+        if reuse_pid {
+            let mut state = host.state.lock().unwrap();
+            state.replaced(0);
+            let running = state.running.as_mut().unwrap();
+            running.pid = candidate_pid;
+            running.answers = false;
+        }
+        drop(prepared.staging);
+        let result = recovered(&host, &prepared.state_dir);
+        assert_eq!(result.is_ok(), !reuse_pid, "{result:?}");
+        assert_eq!(installed(&host), "1.0.0");
+        assert_eq!(running(&host).as_deref(), Some("1.0.0"));
+        assert_eq!(
+            host.state.lock().unwrap().aborted_candidates.len(),
+            usize::from(!reuse_pid)
+        );
+    }
 }
 
 /// A new program that starts but never answers control cannot be asked to leave, and is not
@@ -1863,6 +2080,9 @@ mod systemd {
             candidate_version: promised.into(),
             candidate_sha256: sha256_file(&staging.candidate()).unwrap(),
             endpoint: identity.endpoint.clone(),
+            failed_candidate: None,
+            witnesses: Access::default(),
+            retired_pid: None,
         };
         journal.record(state_dir, Phase::Armed).unwrap();
         (staging, journal)
@@ -1982,5 +2202,65 @@ mod systemd {
             "acceptance: a program that does not start was reverted; {unit} serves as process {}",
             third.pid
         ));
+
+        // Leave a hanging replacement and an interrupted nonterminal journal.
+        // Dropping the staging lock models the original worker disappearing.
+        // The independently registered process has to restore access itself.
+        let (staging, mut journal) = stage_update(
+            host.as_ref(),
+            &state_dir,
+            &program,
+            &third,
+            b"#!/bin/sh\nexec sleep infinity\n",
+            "999.0.1",
+        );
+        let replacing = host.clone();
+        let dir = state_dir.clone();
+        let installed = program.clone();
+        blocking(move || {
+            recovery::arm_from(replacing.as_ref(), &dir, &journal, third.pid, &installed)
+                .expect("start a real systemd recovery worker");
+            let armed = journal.clone();
+            let from = journal.previous(&staging);
+            let to = journal.candidate(&staging);
+            let exchange = exchange(
+                replacing.as_ref(),
+                &staging,
+                &armed,
+                Some(&from),
+                &to,
+                timing,
+                &Patient,
+                "the test service",
+                &mut |pid| {
+                    journal.retired_pid = Some(pid);
+                    journal
+                        .record(&dir, Phase::Switching)
+                        .map_err(|error| format!("{error:#}"))
+                },
+            );
+            assert!(matches!(exchange, Exchange::Begun(None)));
+            drop(staging);
+        })
+        .await
+        .unwrap();
+
+        let deadline = Instant::now() + MANAGER_LIMIT * 3;
+        let restored = loop {
+            if Journal::load(&state_dir).unwrap().is_none()
+                && let Ok(identity) = identify(&profile).await
+            {
+                break identity;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the independent recovery worker did not finish"
+            );
+            tokio::time::sleep(timing.retry).await;
+        };
+        assert_ne!(restored.pid, third.pid);
+        assert_eq!(restored.endpoint, first.endpoint);
+        assert_eq!(sha256_file(&program).unwrap(), candidate_digest);
+        say("acceptance: the recovery worker restored the previous runtime after interruption");
     }
 }

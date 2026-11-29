@@ -97,15 +97,17 @@ After creating or joining a network, stop any foreground `massrelay run` and run
 
 Commands that deliberately remove access explain the consequence and require confirmation. Use `--force` with `stop` to confirm it explicitly in a script. Only do this when you can reach the machine without the service.
 
-Install can start a new service or keep a running one. If it would replace the running service, it refuses before making changes. An install from a detected remote session can register or start a stopped service while leaving the system SSH server alone.
+Run `massrelay install` from a local terminal, SSH, or a MassRelay shell. A matching service keeps running. When the service needs to restart, the command hands off to a background worker. The command prints the plan before acting and gives the log location when work is queued. If your session ends during the switch, reconnect from a paired device to check the result.
 
 `install` lists the service and SSH changes it plans to make and asks before making them. Pass `-y` or `--yes` to skip that question, which you must do when there's no terminal to answer it. Changes to the system SSH server may still need `sudo`, a password, or other operating system approval, which `--yes` doesn't skip. If no usable system SSH server is found, the list says so, and `install` sets up the service and this account's SSH aliases without inbound SSH.
 
+On Linux and macOS, the `sudo` step also registers a root-owned recovery job before replacing the SSH configuration. If the installer exits before it verifies and commits the new configuration, the job can restore the previous configuration, including after a reboot. The machine-wide job stays registered after profile uninstall. Its root-only journal and the latest configuration backups stay available for recovery and are reused by the next SSH configuration change.
+
 From a paired device with a shell grant, use `ssh mr-PEER` or `ssh massrelay-PEER`. MassRelay carries the connection to the host's system OpenSSH server. That server controls login, shell startup, and SSH features. The setup adds an account-specific key file for these loopback logins alongside the current files. Direct SSH keeps its existing configuration. If you change the server's `AuthorizedKeysFile` paths, rerun `massrelay install` to refresh the loopback rule.
 
-When an upgrade requires a change to the system SSH server, run `massrelay install` with the MassRelay service stopped and from an independent route that can tolerate an SSH server reload. System OpenSSH must already be running, reachable on IPv4 loopback, and have an Ed25519 host key.
+System OpenSSH must be running, reachable on IPv4 loopback, and have an Ed25519 host key. MassRelay's built-in shell is available independently of that server. Installation can require the account's usual operating-system permissions to change system SSH.
 
-On Windows, open an elevated PowerShell under the same account that enrolled the device. Run `massrelay install --allow-administrator`, confirm the changes, and enter the account password at the prompt. With `--password-stdin`, also pass `--yes`. The service starts before sign-in and uses Windows PowerShell by default. Use an elevated local terminal for service controls, and rerun `install` if the password changes. Stop the service before rerunning `install.ps1` to upgrade the binary.
+On Windows, run `massrelay install --allow-administrator` in elevated PowerShell under the account that enrolled the device. An elevated MassRelay shell can open that PowerShell remotely. Confirm the changes and enter the account password when prompted. With `--password-stdin`, also pass `--yes`. The service starts before sign-in and uses Windows PowerShell by default. Rerun `install` if the account password changes.
 
 To remove the service and MassRelay's SSH setup, run `massrelay uninstall` after stopping the profile from an access route independent of MassRelay. It lists the removals and asks first, with the same `--yes` option. Your enrollment, device keys, logs, the program, and your own SSH settings stay, as do the records that stop an old SSH alias from naming another device. The `Include` that `install` added to `~/.ssh/config` is removed with the last profile that needs it. Files that were changed since `install` wrote them are left in place and listed. If a removal fails partway, run `uninstall` again.
 
@@ -136,9 +138,11 @@ The relay also hosts an encrypted mailbox for membership and invites. It can see
 
 ## Update MassRelay
 
-Run `massrelay update` from a local console that stays available if MassRelay stops. The command refuses from remote sessions because a local startup check cannot prove peers can reconnect. It queues an independent worker that downloads and checks the release, waits for MassRelay sessions and temporary exposures to end, and restarts the installed service. The command prints where to check progress. If the new service fails its startup check, the worker attempts to restore the previous binary. On Windows, the account running the update needs permission to start the installed service.
+Run `massrelay update` over MassRelay, SSH, or from a local terminal. It queues an independent worker and prints the log location. The worker verifies the download, saves the previous executable, and waits for active sessions and temporary exposures to end before it switches. Once the command says it is queued, close the sessions carrying it so the device can switch. Reconnect from a paired device after the switch.
 
-The command needs a release it can download without a GitHub account. To bring an older installation up to a version that supports `update`, use an independent access route to stop the service, then rerun the installer. If an update was interrupted, rerun `massrelay update` to resume recovery.
+The worker checks fresh sessions from the peers connected before the switch. If there were no active sessions, any paired peer with a shell grant can provide the check. A peer on `0.6.0` can verify access automatically by briefly opening a shell using its existing grant. From an older peer, reconnect and run a command in a fresh shell. If the check fails, the worker restores the saved release. The recovery journal and log describe the result. The updater needs access to the public GitHub release and permission to restore the registered service.
+
+When starting the update on `0.5.10`, keep the MassRelay session open until the update log says it is waiting for the connection to end. Then close it and reconnect from your peer after the service switches. The staged candidate registers recovery during the older updater's self-check.
 
 If you're upgrading from relay-managed membership in v0.4.0 or earlier, create a new network using the setup above.
 

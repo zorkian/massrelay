@@ -4201,6 +4201,103 @@ mod service {
         }
     }
 
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "opens loopback UDP sockets and a disposable PTY"]
+    async fn a_shell_witness_requires_input_or_an_orderly_fin_on_a_fresh_session() {
+        use crate::private::service::Arrival;
+        use crate::terminal::DATA;
+
+        let n = net();
+        let alice = create(&n, "alice", Clock::System);
+        let bob = join(&n, &alice, "bob", Clock::System);
+        let (a, b) = (start(&n, &alice, false).await, start(&n, &bob, true).await);
+        authorize(&a, &b, &[Service::Shell]).await;
+
+        let mut old = open(&a, &b, Service::Shell).await;
+        assert!(matches!(old.reply, ServiceReply::Ready));
+        let mut watch = b.node.watch_arrivals([a.ep].into());
+        wire::frame(&mut old.tx, &[DATA, b':', b'\n'])
+            .await
+            .unwrap();
+        old.tx.finish().unwrap();
+        tokio::time::timeout(T, tokio::io::copy(&mut old.rx, &mut tokio::io::sink()))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            tokio::time::timeout(Duration::ZERO, watch.arrived())
+                .await
+                .is_err()
+        );
+
+        let mut reset = open(&a, &b, Service::Shell).await;
+        assert!(matches!(reset.reply, ServiceReply::Ready));
+        reset.tx.reset(0u32.into()).unwrap();
+        let outcome =
+            tokio::time::timeout(T, tokio::io::copy(&mut reset.rx, &mut tokio::io::sink()))
+                .await
+                .unwrap();
+        assert!(outcome.is_err(), "{outcome:?}");
+        assert!(
+            tokio::time::timeout(Duration::ZERO, watch.arrived())
+                .await
+                .is_err()
+        );
+
+        // A FIN inside a frame is a truncation, not an orderly end between frames.
+        let mut partial = open(&a, &b, Service::Shell).await;
+        assert!(matches!(partial.reply, ServiceReply::Ready));
+        partial.tx.write_all(&[0, 0, 0, 2, DATA]).await.unwrap();
+        partial.tx.finish().unwrap();
+        let outcome =
+            tokio::time::timeout(T, tokio::io::copy(&mut partial.rx, &mut tokio::io::sink()))
+                .await
+                .unwrap();
+        assert!(outcome.is_err(), "{outcome:?}");
+        assert!(
+            tokio::time::timeout(Duration::ZERO, watch.arrived())
+                .await
+                .is_err()
+        );
+
+        let mut clean = open(&a, &b, Service::Shell).await;
+        assert!(matches!(clean.reply, ServiceReply::Ready));
+        assert!(
+            tokio::time::timeout(Duration::ZERO, watch.arrived())
+                .await
+                .is_err()
+        );
+        clean.tx.finish().unwrap();
+        assert_eq!(
+            tokio::time::timeout(T, watch.arrived()).await.unwrap(),
+            (a.ep, Arrival::Shell)
+        );
+        tokio::time::timeout(T, tokio::io::copy(&mut clean.rx, &mut tokio::io::sink()))
+            .await
+            .unwrap()
+            .unwrap();
+        clean.conn.close(0u32.into(), b"done");
+        old.conn.close(0u32.into(), b"done");
+
+        // Keep the callback request alive to verify the authenticated success report.
+        let destination = addr(&b.endpoint);
+        a.node.set_dialer((
+            a.endpoint.clone(),
+            Arc::new(move |_| Some(destination.clone())),
+        ));
+        tokio::spawn(a.node.clone().accept_loop(a.endpoint.clone()));
+        let mut watch = b.node.watch_arrivals([a.ep].into());
+        tokio::time::timeout(T, b.node.request_callback(&b.endpoint, addr(&a.endpoint)))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            tokio::time::timeout(T, watch.arrived()).await.unwrap(),
+            (a.ep, Arrival::Shell)
+        );
+    }
+
     async fn tcp_echo() -> (u16, tokio::sync::mpsc::UnboundedReceiver<&'static str>) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -5194,6 +5291,225 @@ mod runtime {
         (alice, bob, ra, rb)
     }
 
+    // ------------------------------------------------------------- witness
+
+    /// Alice and Bob running and paired, with no grant either way.
+    async fn witness_pair() -> (Net, Member, Member, Runtime<FsMailbox>, Runtime<FsMailbox>) {
+        let n = net();
+        let alice = create(&n, "alice", Clock::System);
+        let bob = join(&n, &alice, "bob", Clock::System);
+        let book = Book::default();
+        let ra = run(&alice, &book, n.mailbox.clone(), None).await;
+        let rb = run(&bob, &book, n.mailbox.clone(), None).await;
+        cmd(&alice, approve(&bob, "bob")).await;
+        cmd(&bob, approve(&alice, "alice")).await;
+        // The first exchange pairs; nothing is granted, so it is refused.
+        let (_, refused, _) = shell_to(&bob, "alice").await;
+        assert!(matches!(refused, ControlReply::Error(_)), "{refused:?}");
+        (n, alice, bob, ra, rb)
+    }
+
+    async fn witness_socket(m: &Member, peers: &[&str]) -> tokio::net::TcpStream {
+        let mut socket = crate::local::connect_on(&m.path, &CONTROL).await.unwrap();
+        let peers = peers.iter().map(|peer| (*peer).to_owned()).collect();
+        wire::send(&mut socket, ControlRequest::Witness { peers })
+            .await
+            .unwrap();
+        socket
+    }
+
+    async fn witness_reply(socket: &mut tokio::net::TcpStream) -> ControlReply {
+        tokio::time::timeout(T, wire::recv(socket))
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    /// Nothing more arrives on the witness connection for a while.
+    async fn witness_waits(socket: &mut tokio::net::TcpStream) {
+        let quiet =
+            tokio::time::timeout(Duration::from_secs(2), wire::recv::<ControlReply>(socket)).await;
+        assert!(quiet.is_err(), "{quiet:?}");
+    }
+
+    fn shell_for(peer: &str) -> ControlRequest {
+        ControlRequest::Enable {
+            peer: peer.into(),
+            service: Service::Shell,
+        }
+    }
+
+    async fn sessions_end(r: &Runtime<FsMailbox>) {
+        let ended = async {
+            while r.live_sessions() > 0 || r.native_workers() > 0 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        tokio::time::timeout(T, ended).await.expect("sessions end");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "opens loopback UDP and TCP sockets"]
+    async fn a_called_back_shell_witnesses_a_runtime_and_a_ping_never_does() {
+        use crate::private::service::Arrival;
+
+        let (_n, alice, bob, ra, rb) = witness_pair().await;
+        let evidence = rt::Evidence {
+            peer: key(&bob),
+            arrival: Arrival::Shell,
+        };
+
+        // Without a shell grant the callback's shell is refused, and the watch goes on.
+        let mut watch = witness_socket(&alice, &["bob"]).await;
+        let progress = witness_reply(&mut watch).await;
+        assert!(
+            matches!(&progress, ControlReply::WitnessProgress { peer, error }
+                if *peer == key(&bob) && error.contains("could not open a shell here")),
+            "{progress:?}"
+        );
+        // A fresh inbound ping from that peer is not evidence.
+        let ping = ControlRequest::Ping {
+            peer: "alice".into(),
+            count: 1,
+            include_route: false,
+        };
+        let (mut ping, started) = tokio::time::timeout(T, rt::request(&bob.path, ping))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(started, ControlReply::PingStarted);
+        assert!(matches!(
+            witness_reply(&mut ping).await,
+            ControlReply::PingSample(Some(_))
+        ));
+        witness_waits(&mut watch).await;
+
+        // A shell the person opens by hand once granted is.
+        assert_eq!(
+            cmd(&alice, shell_for("bob")).await,
+            ControlReply::Changed(true)
+        );
+        let (mut sh, opened, _keep) = shell_to(&bob, "alice").await;
+        assert_eq!(opened, ControlReply::Shell);
+        wire::frame(&mut sh, &[crate::terminal::DATA, b':', b'\n'])
+            .await
+            .unwrap();
+        assert_eq!(
+            witness_reply(&mut watch).await,
+            ControlReply::Witnessed(evidence.clone())
+        );
+        drop((sh, _keep, watch));
+        sessions_end(&ra).await;
+
+        // With the grant in place, the callback alone is enough. Its shell closes at once.
+        let found = tokio::time::timeout(T, rt::witness(&alice.path, vec!["bob".into()]))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(found, evidence);
+        sessions_end(&ra).await;
+        sessions_end(&rb).await;
+        // Nothing was granted to the asking device by calling it back.
+        let ControlReply::Status(view) = cmd(&bob, ControlRequest::Status).await else {
+            panic!("status");
+        };
+        assert!(
+            view.grants.is_empty() && view.defaults.is_empty(),
+            "{view:?}"
+        );
+
+        assert!(ra.stop().await.owner_released);
+        assert!(rb.stop().await.owner_released);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "opens loopback UDP and TCP sockets"]
+    async fn a_peer_that_predates_callbacks_witnesses_by_reconnecting() {
+        use crate::private::service::Arrival;
+
+        let (_n, alice, bob, ra, rb) = witness_pair().await;
+        assert_eq!(
+            cmd(&alice, shell_for("bob")).await,
+            ControlReply::Changed(true)
+        );
+        rb.predate_callbacks();
+
+        let mut watch = witness_socket(&alice, &["bob", "nobody"]).await;
+        let mut errors = BTreeMap::new();
+        for _ in 0..2 {
+            let ControlReply::WitnessProgress { peer, error } = witness_reply(&mut watch).await
+            else {
+                panic!("progress");
+            };
+            errors.insert(peer, error);
+        }
+        assert!(errors.contains_key("nobody"), "{errors:?}");
+        let error = &errors[&key(&bob)];
+        assert!(error.contains("predate callbacks"), "{error}");
+        witness_waits(&mut watch).await;
+        // Bob's own reconnect, as an older release makes it.
+        let (mut sh, opened, _keep) = shell_to(&bob, "alice").await;
+        assert_eq!(opened, ControlReply::Shell);
+        wire::frame(&mut sh, &[crate::terminal::DATA, b':', b'\n'])
+            .await
+            .unwrap();
+        assert_eq!(
+            witness_reply(&mut watch).await,
+            ControlReply::Witnessed(rt::Evidence {
+                peer: key(&bob),
+                arrival: Arrival::Shell,
+            })
+        );
+        drop((sh, _keep));
+        assert!(ra.stop().await.owner_released);
+        assert!(rb.stop().await.owner_released);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "opens loopback UDP and TCP sockets"]
+    async fn a_declined_pairing_never_witnesses_and_a_dropped_watch_ends() {
+        let (_n, alice, bob, ra, rb) = witness_pair().await;
+        assert_eq!(
+            cmd(&alice, shell_for("bob")).await,
+            ControlReply::Changed(true)
+        );
+        let decline = ControlRequest::Decline {
+            peer: "alice".into(),
+        };
+        assert_eq!(cmd(&bob, decline).await, ControlReply::Done);
+
+        let mut watch = witness_socket(&alice, &["bob"]).await;
+        let progress = witness_reply(&mut watch).await;
+        assert!(
+            matches!(&progress, ControlReply::WitnessProgress { error, .. }
+                if error.contains("could not ask for a callback")),
+            "{progress:?}"
+        );
+        witness_waits(&mut watch).await;
+        // Bob's decline holds: the watch did not pair the devices again.
+        let ControlReply::Peers(peers) = cmd(&alice, ControlRequest::Peers).await else {
+            panic!("peers");
+        };
+        let bob_on_alice = peers.iter().find(|p| p.key == key(&bob)).unwrap();
+        assert!(!bob_on_alice.paired, "{bob_on_alice:?}");
+        // The command leaving ends the watch, and nothing is left for the stop to abort.
+        drop(watch);
+        assert_eq!(
+            ra.stop().await,
+            Stopped {
+                aborted: vec![],
+                native_workers: 0,
+                owner_released: true
+            }
+        );
+        assert!(rb.stop().await.owner_released);
+        // A runtime that is not running cannot witness anything.
+        assert!(rt::witness(&alice.path, vec!["bob".into()]).await.is_err());
+    }
+
     // ----------------------------------------------------------------- SSH
 
     /// The dedicated key file an install creates in a profile.
@@ -5447,14 +5763,28 @@ mod runtime {
             assert_eq!(text(), header);
 
             // A live tunnel holds one key line, for loopback and a bounded time.
+            ra.predate_callbacks();
+            let mut watch = witness_socket(&bob, &["alice"]).await;
+            assert!(matches!(
+                witness_reply(&mut watch).await,
+                ControlReply::WitnessProgress { .. }
+            ));
             let (mut one, reply, one_life) = ssh_to(&alice, "bob", Some(one_key)).await;
             assert_eq!(reply, ControlReply::Connected);
             expect_data(&mut one, BANNER).await;
             let (first, true) = connections.recv().await.unwrap() else {
                 panic!("expected a connection")
             };
+            witness_waits(&mut watch).await;
             wire::frame(&mut one, b"\x01ping").await.unwrap();
             expect_data(&mut one, b"ping").await;
+            assert_eq!(
+                witness_reply(&mut watch).await,
+                ControlReply::Witnessed(rt::Evidence {
+                    peer: key(&alice),
+                    arrival: crate::private::service::Arrival::Ssh,
+                })
+            );
             let lines = authorized(&keys);
             assert_eq!(lines.len(), 1, "{lines:?}");
             let expiry = lines[0]

@@ -43,8 +43,8 @@ use super::*;
 use crate::update::Service as _;
 
 const START_REQUIRED: &str = "nothing was queued: the update could not confirm that this \
-    account can start the service. Run 'massrelay update' from an elevated local PowerShell \
-    under the account that installed the service";
+    account can start the service. Open an elevated MassRelay shell or PowerShell under the \
+    account that installed the service and run 'massrelay update'";
 
 /// Set for a queued update alone: its input is the gate it waits at before doing anything.
 /// A queued install has `installer::QUEUED` for the same.
@@ -90,7 +90,7 @@ pub(super) fn queue_install(
         dir,
         program,
         command,
-        installer::QUEUED,
+        (installer::QUEUED, None),
         super::super::INSTALL_LOG,
         &message.0,
     )
@@ -103,7 +103,7 @@ fn queue(
     dir: &Path,
     program: &str,
     command: &str,
-    gate: &str,
+    (gate, active): (&str, Option<&str>),
     log_name: &str,
     message: &[u8],
 ) -> Result<String> {
@@ -114,7 +114,17 @@ fn queue(
         let mut worker = Gated::create(
             program,
             command,
-            env::vars_os(),
+            env::vars_os()
+                .filter(|(name, _)| {
+                    !name
+                        .to_string_lossy()
+                        .eq_ignore_ascii_case(crate::update::QUEUED_ACCESS)
+                })
+                .chain(
+                    active
+                        .into_iter()
+                        .map(|value| (crate::update::QUEUED_ACCESS.into(), value.into())),
+                ),
             log,
             &lock,
             gate,
@@ -135,7 +145,7 @@ impl Managed {
     /// path of the log it writes: `update.log`, or the new file itself if that could not be
     /// replaced. `program` must be the one the service runs. Refused while an earlier queued
     /// update, or its helper, is still running.
-    pub(crate) fn queue_update(&self, program: &Path) -> Result<String> {
+    pub(crate) fn queue_update(&self, program: &Path, active: &str) -> Result<String> {
         self.controllable().context(START_REQUIRED)?;
         self.trusts(program)?;
         ensure!(
@@ -158,7 +168,7 @@ impl Managed {
             Path::new(&self.dir),
             &program,
             &command,
-            GATE,
+            (GATE, Some(active)),
             super::super::UPDATE_LOG,
             &[],
         )

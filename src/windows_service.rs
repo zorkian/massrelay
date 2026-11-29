@@ -46,11 +46,12 @@ use crate::{installer, private::runtime::Identity};
 
 #[cfg(windows)]
 mod native;
+mod recovery_task;
 #[cfg(windows)]
 pub use native::{
     Managed, control, handoff, is_default_shell, managed, plan_install, plan_uninstall,
-    private_audit, private_marker, serve, serving, ssh_files, ssh_private_dir, until_stopped,
-    wait_for_activation,
+    private_audit, private_marker, restore, serve, serving, ssh_files, ssh_private_dir,
+    until_stopped, wait_for_activation,
 };
 
 #[derive(clap::Args)]
@@ -160,18 +161,24 @@ fn read_secret_line(mut input: impl Read, limit: usize) -> std::io::Result<Secre
     Ok(line)
 }
 
-/// The length of an approval: a SHA-256 digest in hexadecimal.
-const APPROVAL: usize = 64;
-
 /// What a queued install is told once it is activated: the approval, then the number of the
 /// password's UTF-16 units and those units, its final NUL among them. No units mean that the
 /// running service is to be kept.
 fn handoff_message(approval: &str, password: Option<&Secret>) -> Result<Secret<u8>> {
-    ensure!(approval.len() == APPROVAL, "not an install approval");
+    let approval_size =
+        u32::try_from(approval.len()).context("the install plan cannot be framed")?;
     let units = password.map_or(&[][..], |password| &password.0);
     let count = u32::try_from(units.len()).context("the password is too long to hand over")?;
     // Room for all of it at once, so that no copy is left behind by a reallocation.
-    let mut message = Secret(Vec::with_capacity(APPROVAL + 4 + units.len() * 2));
+    let size = units
+        .len()
+        .checked_mul(2)
+        .and_then(|bytes| bytes.checked_add(approval.len()))
+        .and_then(|bytes| bytes.checked_add(8))
+        .context("the install handoff cannot be framed")?;
+    let mut message = Secret(Vec::new());
+    message.0.try_reserve_exact(size)?;
+    message.0.extend_from_slice(&approval_size.to_le_bytes());
     message.0.extend_from_slice(approval.as_bytes());
     message.0.extend_from_slice(&count.to_le_bytes());
     for unit in units {
@@ -184,7 +191,12 @@ fn handoff_message(approval: &str, password: Option<&Secret>) -> Result<Secret<u
 fn read_handoff(mut message: impl Read) -> Result<(String, Option<Secret>)> {
     const CUT: &str = "the command that queued this install ended before it had handed it \
         over, so nothing was done";
-    let mut approval = vec![0; APPROVAL];
+    let mut size = [0; 4];
+    message.read_exact(&mut size).context(CUT)?;
+    let size = u32::from_le_bytes(size) as usize;
+    let mut approval = Vec::new();
+    approval.try_reserve_exact(size)?;
+    approval.resize(size, 0);
     message.read_exact(&mut approval).context(CUT)?;
     let approval = String::from_utf8(approval).context("not an install approval")?;
     let mut count = [0; 4];
@@ -426,28 +438,35 @@ impl InstallPlan {
 
     /// Decide what a command in a session that depends on `runtime` does about the service,
     /// which has to be that runtime's. `service` is the registered service's process and
-    /// whether it is fully running, and `current` whether the runtime is this program. A
-    /// password given to be stored means that the service is registered again.
+    /// whether it is fully running, `current` whether the runtime is this program, and
+    /// `restorable` whether the registration found starts the runtime's program, which is
+    /// still there. A password given to be stored means that the service is registered
+    /// again. Anything but keeping restarts the service, which is done only where putting
+    /// the registration back would start the runtime that carries the session again.
     fn consider(
         &mut self,
         runtime: &Identity,
         service: Option<(u32, bool)>,
         current: bool,
+        restorable: bool,
     ) -> Result<()> {
         ensure!(
             service.is_some_and(|(process, _)| process == runtime.pid),
             installer::NOT_THE_SERVICE
         );
+        let running = service.is_some_and(|(_, running)| running);
         let registered = matches!(
             &self.shown.existing,
             Some((found, true))
                 if found.command == self.shown.command && found.start == AUTO_START
         );
-        let exact = registered
-            && service.is_some_and(|(_, running)| running)
-            && current
-            && !self.shown.grant
-            && !self.options.password_stdin;
+        let exact =
+            registered && running && current && !self.shown.grant && !self.options.password_stdin;
+        ensure!(
+            exact || (running && restorable && matches!(self.shown.existing, Some((_, true)))),
+            "the service's registration cannot be verified to start the service carrying this \
+             session again if the new one fails. Nothing was changed"
+        );
         self.kept = exact.then(|| runtime.clone());
         Ok(())
     }
@@ -460,6 +479,20 @@ impl InstallPlan {
     #[cfg(windows)]
     pub fn registers_new(&self) -> bool {
         self.shown.existing.is_none()
+    }
+
+    /// Whether the service was shown running, so that what applies this has to establish
+    /// what it may do about that runtime.
+    #[cfg(windows)]
+    pub fn found_running(&self) -> bool {
+        matches!(self.shown.existing, Some((_, true)))
+    }
+
+    /// In the process finishing a queued install: a password was handed over to be stored,
+    /// which, as with --password-stdin, means that the service is registered again.
+    #[cfg(windows)]
+    pub fn stores_password(&mut self, given: bool) {
+        self.options.password_stdin |= given;
     }
 
     /// Everything a confirmation of this approves, to compare across processes.
@@ -480,6 +513,73 @@ impl InstallPlan {
     fn grant(&self, needed: bool) -> Result<bool> {
         ensure!(!needed || self.shown.grant, Self::CHANGED);
         Ok(needed)
+    }
+}
+
+/// What a handed-over install records before it reconfigures the service, so that the
+/// previous registration can be put back after the process that changed it was killed or
+/// Windows restarted. No password: the restored command keeps the account, and Windows keeps
+/// the password that was verified for it.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Saved {
+    dir: String,
+    name: String,
+    /// The command line the install registers.
+    written: String,
+    /// The command line and start type found, if the service was registered.
+    previous: Option<(String, u32)>,
+    running: bool,
+}
+
+impl Saved {
+    #[cfg(test)]
+    pub fn example() -> Self {
+        Self {
+            dir: r"C:\state".into(),
+            name: "MassRelay-0123456789abcdef".into(),
+            written: "written".into(),
+            previous: Some(("previous".into(), AUTO_START)),
+            running: true,
+        }
+    }
+
+    /// Whether the registration found, as `command` and `start`, is the previous one rather
+    /// than the one written. Refuses one that is neither, which is left as it is.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fn found_previous(&self, command: &str, start: u32) -> Result<bool> {
+        let previous = self
+            .previous
+            .as_ref()
+            .is_some_and(|(found, kind)| found == command && *kind == start);
+        ensure!(
+            previous || command == self.written,
+            "the service {} is neither as the interrupted install found it nor as it \
+             registered it, so it was left as it is",
+            self.name
+        );
+        Ok(previous)
+    }
+}
+
+impl InstallPlan {
+    /// What `Saved` records of this plan: what was shown, which `finish` requires to hold.
+    pub fn saved(&self) -> Result<Saved> {
+        let Approval {
+            dir,
+            name,
+            command,
+            existing,
+            ..
+        } = &self.shown;
+        Ok(Saved {
+            dir: dir.clone(),
+            name: name.clone(),
+            written: command.clone(),
+            previous: existing
+                .as_ref()
+                .map(|(found, _)| (found.command.clone(), found.start)),
+            running: existing.as_ref().is_some_and(|(_, running)| *running),
+        })
     }
 }
 
@@ -542,6 +642,17 @@ fn unregister(service: &impl Unregister) -> Result<()> {
         "the service is marked for deletion but has not stopped. Windows removes it once it \
          stops, at the latest when Windows restarts",
     )
+}
+
+/// Whether the registered `command` starts `program`, a canonical drive-letter path, as
+/// `command_line` writes one. Windows compares paths without regard to ASCII case.
+fn starts_program(command: &str, program: &str) -> bool {
+    quote(program).is_ok_and(|quoted| {
+        command
+            .get(..quoted.len())
+            .is_some_and(|start| start.eq_ignore_ascii_case(&quoted))
+            && command[quoted.len()..].starts_with(' ')
+    })
 }
 
 /// Quote one argument for a service command line.
@@ -682,6 +793,24 @@ fn untrusted<'a>(security: &'a Security, role: Role, account: &str) -> Option<&'
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recovery_acts_only_on_the_registration_it_replaced_or_wrote() -> Result<()> {
+        let saved = Saved::example();
+        assert!(saved.found_previous("previous", AUTO_START)?);
+        assert!(!saved.found_previous("written", AUTO_START)?);
+        assert!(!saved.found_previous("written", 3)?);
+        // The previous command with another start type was changed by someone else.
+        assert!(saved.found_previous("previous", 3).is_err());
+        assert!(saved.found_previous("other", AUTO_START).is_err());
+        let fresh = Saved {
+            previous: None,
+            ..saved
+        };
+        assert!(!fresh.found_previous("written", AUTO_START)?);
+        assert!(fresh.found_previous("previous", AUTO_START).is_err());
+        Ok(())
+    }
 
     const ACCOUNT: &str = "S-1-5-21-1-2-3-1001";
     const OTHER: &str = "S-1-5-21-1-2-3-1002";
@@ -999,15 +1128,27 @@ mod tests {
 
         let mut exact = plan(&|_, _| {});
         let replacing = exact.approval();
-        exact.consider(&runtime, running, true)?;
+        exact.consider(&runtime, running, true, false)?;
         assert!(exact.keeps());
         // A finishing process cannot take one for the other.
         assert_ne!(exact.approval(), replacing);
 
-        // Another program or one not serving normally, and a start or stop under way.
-        for (service, current) in [(running, false), (Some((runtime.pid, false)), true)] {
+        // Another program, which is replaced only if the registration found would start it
+        // again.
+        let mut plan_for_other = plan(&|_, _| {});
+        plan_for_other.consider(&runtime, running, false, true)?;
+        assert!(!plan_for_other.keeps());
+        assert!(
+            plan(&|_, _| {})
+                .consider(&runtime, running, false, false)
+                .is_err()
+        );
+        // A runtime that is not serving normally is never restarted from its own session:
+        // a start or stop is under way.
+        for restorable in [true, false] {
             let mut plan = plan(&|_, _| {});
-            plan.consider(&runtime, service, current)?;
+            let starting = Some((runtime.pid, false));
+            assert!(plan.consider(&runtime, starting, true, restorable).is_err());
             assert!(!plan.keeps());
         }
         // Anything the install would change, and a password that is to be stored.
@@ -1019,17 +1160,51 @@ mod tests {
             &|_, options| options.password_stdin = true,
         ];
         for change in changes {
-            let mut plan = plan(change);
-            plan.consider(&runtime, running, true)?;
-            assert!(!plan.keeps());
+            let mut restarting = plan(change);
+            restarting.consider(&runtime, running, true, true)?;
+            assert!(!restarting.keeps());
+            assert!(
+                plan(change)
+                    .consider(&runtime, running, true, false)
+                    .is_err()
+            );
         }
+        // A password handed to a finishing process counts as one to be stored.
+        let mut finishing = plan(&|_, _| {});
+        finishing.options.password_stdin |= true;
+        finishing.consider(&runtime, running, true, true)?;
+        assert!(!finishing.keeps());
         // The session depends on something else than this service.
         for service in [None, Some((41, true))] {
             let mut plan = plan(&|_, _| {});
-            assert!(plan.consider(&runtime, service, true).is_err());
+            assert!(plan.consider(&runtime, service, true, true).is_err());
             assert!(!plan.keeps());
         }
         Ok(())
+    }
+
+    #[test]
+    fn only_the_program_a_registration_names_is_taken_to_be_restorable() {
+        let command = r#""C:\Program Files\MassRelay\massrelay.exe" --state-dir "C:\s" service MassRelay-1 --shell "C:\sh.exe""#;
+        assert!(starts_program(
+            command,
+            r"C:\Program Files\MassRelay\massrelay.exe"
+        ));
+        assert!(starts_program(
+            command,
+            r"c:\program files\massrelay\MASSRELAY.EXE"
+        ));
+        for other in [
+            r"C:\Program Files\MassRelay\massrelay",
+            r"C:\Program Files\MassRelay\massrelay.exe2",
+            r"C:\Program Files\MassRelay",
+            r"C:\sh.exe",
+            "",
+        ] {
+            assert!(!starts_program(command, other), "{other}");
+        }
+        assert!(!starts_program("", r"C:\m.exe"));
+        assert!(!starts_program(r#""C:\m.exe""#, r"C:\m.exe"));
     }
 
     #[test]
@@ -1037,7 +1212,7 @@ mod tests {
         use std::io::Write as _;
 
         let patient = Duration::from_secs(30);
-        let approval = "a".repeat(APPROVAL);
+        let approval = "confirmed install plan".to_owned();
         // Beyond ASCII and the basic plane, with the NUL Windows expects.
         let password: Vec<u16> = "p+ss wörd \u{1F511}\0".encode_utf16().collect();
         let sent = |bytes: &[u8]| -> Result<(String, Option<Secret>)> {

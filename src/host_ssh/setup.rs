@@ -11,7 +11,8 @@
 //! reload; a removal holds it throughout. Nothing replaces `sshd_config` before the server
 //! itself, reading a staged copy, has shown that the only difference is the added key file
 //! for this account's loopback logins. A failure after the replacement puts the previous
-//! file back, and a reload that may not have happened is recorded for the next run.
+//! file back. On Unix the system manager keeps an independent recovery job and retries
+//! restoration after an interruption until the old listener answers again.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -97,6 +98,7 @@ impl Staged {
     }
 
     /// The copy now is the configuration, so nothing is left to remove.
+    #[cfg(any(windows, test))]
     pub(super) fn consumed(mut self) {
         self.cleanup = None;
     }
@@ -151,6 +153,14 @@ pub(super) trait System: Send {
     fn stage(&self, contents: &[u8]) -> Result<Staged>;
     /// Atomically put `staged` in place of the configuration, if that still is `expected`.
     fn replace(&self, staged: Staged, expected: &[u8]) -> Result<()>;
+    #[cfg(unix)]
+    fn apply_protected(
+        &self,
+        _transaction: Transaction<'_>,
+        _finish: &mut dyn FnMut() -> Result<()>,
+    ) -> Option<Result<(), Failed>> {
+        None
+    }
     /// Fails with [`Unavailable`] if the system server evidently is not running.
     fn running(&self) -> Result<()>;
     /// How the running system server reloads. Refuses one started with another
@@ -168,7 +178,7 @@ pub(super) trait System: Send {
 
 /// A connection the server is asked about.
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct Connection {
+pub(super) struct Connection {
     user: String,
     host: &'static str,
     address: &'static str,
@@ -240,9 +250,13 @@ fn effective(
 }
 
 /// What the server must say about a staged configuration.
-type Expected = Vec<(Connection, String)>;
+pub(super) type Expected = Vec<(Connection, String)>;
 
-fn verify(system: &dyn System, staged: &Staged, expected: &Expected) -> Result<()> {
+pub(super) fn verify(
+    system: &dyn System,
+    staged: &Staged,
+    expected: &Expected,
+) -> Result<Vec<(String, String)>> {
     let path = staged
         .path
         .to_str()
@@ -253,12 +267,18 @@ fn verify(system: &dyn System, staged: &Staged, expected: &Expected) -> Result<(
             Access::Administrator,
         )
         .context("the SSH server rejected the new configuration; nothing was changed")?;
+    let mut checked = Vec::new();
     for (connection, expected) in expected {
-        let found = effective(system, &staged.path, connection, Access::Administrator)?;
+        let about = connection.argument();
+        let printed = system.sshd(
+            &["-T", "-f", path, "-C", &about].map(str::to_owned),
+            Access::Administrator,
+        )?;
+        let found = config::effective_output(&printed);
         if &found == expected {
+            checked.push((about, printed));
             continue;
         }
-        let about = connection.argument();
         let differs = expected
             .lines()
             .zip(found.lines())
@@ -272,17 +292,21 @@ fn verify(system: &dyn System, staged: &Staged, expected: &Expected) -> Result<(
             system.config().display()
         );
     }
-    Ok(())
+    Ok(checked)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct Change {
-    original: Vec<u8>,
-    candidate: Vec<u8>,
+pub(super) struct Change {
+    pub original: Vec<u8>,
+    pub candidate: Vec<u8>,
 }
 
 /// The configuration, first, and every file it includes, each path once.
-fn configuration(system: &dyn System, main: &[u8], access: Access) -> Result<Vec<Vec<u8>>> {
+pub(super) fn configuration(
+    system: &dyn System,
+    main: &[u8],
+    access: Access,
+) -> Result<Vec<Vec<u8>>> {
     let mut files = Vec::new();
     // What each included path holds, and the deepest nesting it is followed at. It is
     // followed again only through a longer chain, which holds every chain to the server's
@@ -837,7 +861,7 @@ pub(super) fn refused(error: anyhow::Error) -> anyhow::Error {
 }
 
 /// `error`, and what also went wrong while dealing with it.
-fn also(error: anyhow::Error, then: Result<()>) -> anyhow::Error {
+pub(super) fn also(error: anyhow::Error, then: Result<()>) -> anyhow::Error {
     match then {
         Ok(()) => error,
         Err(other) => error.context(format!("then also: {other:#}")),
@@ -882,15 +906,10 @@ impl InstallPlan {
     /// Make the changes shown. Fails, leaving things as they were, if what was shown no
     /// longer holds.
     pub(crate) fn apply(self) -> Result<()> {
-        self.perform(false).map_err(refused)
+        self.perform().map_err(refused)
     }
 
-    /// Reconcile private profile files without replacing or reloading the shared server.
-    pub(crate) fn apply_retaining_server(self) -> Result<()> {
-        self.perform(true).map_err(refused)
-    }
-
-    fn perform(self, retain_server: bool) -> Result<()> {
+    fn perform(self) -> Result<()> {
         let system = self.system.as_ref();
         let profile = &self.profile;
         // Before either lock: a password may be typed here.
@@ -913,17 +932,12 @@ impl InstallPlan {
         }
 
         let mut record = Record::load(profile, system.user())?;
-        ensure!(
-            !retain_server || (install.change.is_none() && !record.reload_pending),
-            "unsafe to install from this session: system SSH needs a configuration change or \
-             reload, and MassRelay cannot verify that you can reconnect. Nothing was changed"
-        );
         let created = {
             let _keys = lock(profile, AUTHORIZED_KEYS_LOCK)?;
             owned::make_key_file(profile, &mut record)?
         };
         if let Err(error) = finish(system, profile, &found, &install, &mut record) {
-            let undone = if created {
+            let undone = if created && !record.reload_pending {
                 record.key_file = KeyFile::Unclaimed;
                 lock(profile, AUTHORIZED_KEYS_LOCK)
                     .and_then(|_keys| remove(&profile.join(AUTHORIZED_KEYS)))
@@ -977,47 +991,62 @@ fn finish(
     install: &Install,
     record: &mut Record,
 ) -> Result<()> {
-    let answering = || answers(system, found.port, &found.host_key);
-    let owed = record.reload_pending;
-    if let Some(change) = &install.change {
-        // Recorded first: whatever interrupts this, the next run knows to reload.
-        record.reload_pending = true;
-        record.save(profile)?;
-        if let Err(failed) = commit(
-            system,
-            change,
-            &install.expected,
-            Some(&found.reload),
-            answering,
-        ) {
-            record.reload_pending = failed.owes_reload(owed);
-            return Err(also(failed.error, record.save(profile)));
-        }
-    } else if owed {
-        system.reload(&found.reload)?;
-        answering()?;
-    }
-    record.reload_pending = false;
     let server = Server {
         user: system.user().to_owned(),
         port: found.port,
         host_key: found.host_key.clone(),
         authorized_keys: profile.join(AUTHORIZED_KEYS),
     };
-    let written = record.save(profile).and_then(|()| {
-        let contents = serde_json::to_vec(&server)?;
-        // The runtime reads the description under this lock.
+    let description = profile.join(SERVER_FILE);
+    let previous = read_description(&description)?;
+    let mut described = false;
+    let mut publish = || {
         let _keys = lock(profile, AUTHORIZED_KEYS_LOCK)?;
-        write_private(&profile.join(SERVER_FILE), &contents)
-    });
-    match (written, &install.change) {
-        (Err(error), Some(change)) => {
-            let failed = restore(system, change, Some(&found.reload), error);
+        write_private(&description, &serde_json::to_vec(&server)?)?;
+        described = true;
+        Ok(())
+    };
+    let owed = record.reload_pending;
+    let unchanged = || Change {
+        original: found.configuration().to_vec(),
+        candidate: found.configuration().to_vec(),
+    };
+    if let Some(change) = install
+        .change
+        .as_ref()
+        .map(std::borrow::Cow::Borrowed)
+        .or_else(|| owed.then(|| std::borrow::Cow::Owned(unchanged())))
+    {
+        record.reload_pending = true;
+        record.save(profile)?;
+        if let Err(failed) = commit(
+            system,
+            Transaction {
+                change: &change,
+                expected: &install.expected,
+                reload: Some(&found.reload),
+                listener: Some((found.port, &found.host_key)),
+            },
+            &mut publish,
+        ) {
+            let restored = if described {
+                lock(profile, AUTHORIZED_KEYS_LOCK).and_then(|_keys| {
+                    previous.as_ref().map_or_else(
+                        || remove(&description),
+                        |contents| write_private(&description, contents),
+                    )
+                })
+            } else {
+                Ok(())
+            };
             record.reload_pending = failed.owes_reload(owed);
-            Err(also(failed.error, record.save(profile)))
+            return Err(also(also(failed.error, restored), record.save(profile)));
         }
-        (written, _) => written,
+    } else {
+        publish()?;
     }
+    record.reload_pending = false;
+    record.save(profile)
 }
 
 /// Wait until the server answers with its host key.
@@ -1035,7 +1064,7 @@ fn answers(system: &dyn System, port: u16, host_key: &str) -> Result<()> {
 
 /// Where a change that failed left the configuration.
 #[derive(Clone, Copy)]
-enum LeftAs {
+pub(super) enum LeftAs {
     /// Never replaced.
     Untouched,
     /// Replaced, then put back and reloaded.
@@ -1044,9 +1073,9 @@ enum LeftAs {
     Unsettled,
 }
 
-struct Failed {
-    error: anyhow::Error,
-    left: LeftAs,
+pub(super) struct Failed {
+    pub error: anyhow::Error,
+    pub left: LeftAs,
 }
 
 impl Failed {
@@ -1059,23 +1088,41 @@ impl Failed {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct Transaction<'a> {
+    pub change: &'a Change,
+    pub expected: &'a Expected,
+    pub reload: Option<&'a Reload>,
+    pub listener: Option<(u16, &'a str)>,
+}
+
 /// Verify a staged copy, put it in place and reload, restoring the previous file on failure.
 fn commit(
     system: &dyn System,
-    change: &Change,
-    expected: &Expected,
-    reload: Option<&Reload>,
-    healthy: impl FnOnce() -> Result<()>,
+    transaction: Transaction<'_>,
+    finish: &mut dyn FnMut() -> Result<()>,
 ) -> Result<(), Failed> {
+    #[cfg(unix)]
+    if let Some(result) = system.apply_protected(transaction, finish) {
+        return result;
+    }
+    let Transaction {
+        change,
+        expected,
+        reload,
+        listener,
+    } = transaction;
     // The very file that replaces the configuration is the one verified.
     let staged = system
         .stage(&change.candidate)
-        .and_then(|staged| verify(system, &staged, expected).map(|()| staged))
+        .and_then(|staged| verify(system, &staged, expected).map(|_| staged))
         .map_err(|error| Failed {
             error,
             left: LeftAs::Untouched,
         })?;
-    if let Err(error) = system.replace(staged, &change.original) {
+    if change.original != change.candidate
+        && let Err(error) = system.replace(staged, &change.original)
+    {
         // As a rule nothing happened. See, rather than assume.
         let left = match system.read_config(Access::Administrator) {
             Ok(Some(now)) if now == change.original => LeftAs::Untouched,
@@ -1083,13 +1130,15 @@ fn commit(
         };
         return Err(Failed { error, left });
     }
-    match reload {
-        Some(reload) => system
-            .reload(reload)
-            .and_then(|()| healthy())
-            .map_err(|error| restore(system, change, Some(reload), error)),
+    let healthy = || match listener {
+        Some((port, key)) => answers(system, port, key),
         None => Ok(()),
-    }
+    };
+    reload
+        .map_or(Ok(()), |reload| system.reload(reload))
+        .and_then(|()| healthy())
+        .and_then(|()| finish())
+        .map_err(|error| restore(system, change, reload, error))
 }
 
 /// Put the previous configuration back after `error`, and say what became of it.
@@ -1410,26 +1459,32 @@ fn reload_for(system: &dyn System, access: Access) -> Result<Option<Reload>> {
 /// an error that it was tried and failed.
 fn settle(system: &dyn System) -> Result<Option<String>> {
     let checked = (|| {
-        let Some(current) = system.read_config(Access::Administrator)? else {
-            return match system.running() {
-                Err(error) if error.is::<Unavailable>() => Ok(None),
-                Err(error) => Err(error),
-                Ok(()) => bail!("{} is missing", system.config().display()),
-            };
+        let Some(reload) = reload_for(system, Access::Administrator)? else {
+            return Ok(None);
         };
-        let staged = system.stage(&current)?;
-        let path = staged
-            .path
-            .to_str()
-            .context("the configuration's path is not Unicode")?;
-        system.sshd(
-            &["-t".to_owned(), "-f".to_owned(), path.to_owned()],
-            Access::Administrator,
-        )?;
-        reload_for(system, Access::Administrator)
+        let current = system
+            .read_config(Access::Administrator)?
+            .with_context(|| format!("{} is missing", system.config().display()))?;
+        let files = configuration(system, &current, Access::Administrator)?;
+        let (port, _, key) = listener(system, &files)?;
+        Ok::<_, anyhow::Error>(Some((current, reload, port, key)))
     })();
     match checked {
-        Ok(Some(reload)) => system.reload(&reload).map(|()| None),
+        Ok(Some((current, reload, port, key))) => commit(
+            system,
+            Transaction {
+                change: &Change {
+                    original: current.clone(),
+                    candidate: current,
+                },
+                expected: &Vec::new(),
+                reload: Some(&reload),
+                listener: Some((port, &key)),
+            },
+            &mut || Ok(()),
+        )
+        .map(|()| None)
+        .map_err(|failed| failed.error),
         Ok(None) => Ok(None),
         Err(error) => Ok(Some(format!(
             "a running SSH server may not have read an earlier change, and cannot safely be \
@@ -1564,18 +1619,6 @@ impl ProfileRemoval {
             ensure!(shown.change == now.change, CHANGED);
         }
 
-        // An unusable description is removed all the same, and then not put back.
-        let description = profile.join(SERVER_FILE);
-        let previous = read_description(&description).unwrap_or_default();
-        remove(&description)?;
-        let restore_description = |error: anyhow::Error| {
-            let restored = previous
-                .as_ref()
-                .map_or(Ok(()), |contents| write_private(&description, contents));
-            also(error, restored)
-        };
-        // A reload that was tried and failed, reported once the profile is clean.
-        let mut failed_reload = None;
         if let Some(change) = now.change.take() {
             let verified = match &unusable {
                 // Without a record, an interrupted change could pass for a finished one.
@@ -1588,23 +1631,32 @@ impl ProfileRemoval {
                      {error:#}"
                 )),
                 Ok(expected) => {
-                    let reload = reload_for(system, Access::Administrator);
+                    let reload = reload_for(system, Access::Administrator)?;
+                    let endpoint = reload
+                        .as_ref()
+                        .map(|_| {
+                            let files =
+                                configuration(system, &change.original, Access::Administrator)?;
+                            listener(system, &files).map(|(port, _, key)| (port, key))
+                        })
+                        .transpose()?;
                     let owed = record.reload_pending;
                     record.reload_pending = true;
-                    record.save(profile).map_err(&restore_description)?;
-                    let how = reload.as_ref().ok().and_then(Option::as_ref);
-                    if let Err(failed) = commit(system, &change, &expected, how, || Ok(())) {
+                    record.save(profile)?;
+                    if let Err(failed) = commit(
+                        system,
+                        Transaction {
+                            change: &change,
+                            expected: &expected,
+                            reload: reload.as_ref(),
+                            listener: endpoint.as_ref().map(|(port, key)| (*port, key.as_str())),
+                        },
+                        &mut || Ok(()),
+                    ) {
                         record.reload_pending = failed.owes_reload(owed);
-                        let error = also(failed.error, record.save(profile));
-                        return Err(restore_description(error));
+                        return Err(also(failed.error, record.save(profile)));
                     }
-                    match reload {
-                        Ok(_) => record.reload_pending = false,
-                        Err(error) => now.left.push(format!(
-                            "{config} was changed, but MassRelay cannot reload the server, so \
-                             reload it yourself: {error:#}"
-                        )),
-                    }
+                    record.reload_pending = false;
                 }
             }
         } else if record.reload_pending {
@@ -1616,12 +1668,16 @@ impl ProfileRemoval {
                 Ok(()) if rights => match settle(system) {
                     Ok(None) => record.reload_pending = false,
                     Ok(Some(why)) => now.left.push(why),
-                    Err(error) => failed_reload = Some(error),
+                    Err(error) => return Err(error.context(
+                        "the SSH server still has not reloaded an earlier change; run 'massrelay \
+                         uninstall' again",
+                    )),
                 },
                 Ok(()) => bail!(CHANGED),
             }
         }
 
+        remove(&profile.join(SERVER_FILE))?;
         match owned::disposition(system, profile, &record)? {
             Disposition::Absent => {}
             Disposition::Remove => remove(&key_file)?,
@@ -1652,15 +1708,6 @@ impl ProfileRemoval {
         // What was kept is said even when the removal goes on to fail.
         for note in &now.notes {
             println!("Note: {note}");
-        }
-        if let Some(error) = failed_reload {
-            for left in &now.left {
-                println!("Remains: {left}");
-            }
-            return Err(error.context(
-                "the SSH server still has not reloaded an earlier change; run 'massrelay \
-                 uninstall' again",
-            ));
         }
         if now.left.is_empty() {
             println!("System SSH      MassRelay's setup is removed");

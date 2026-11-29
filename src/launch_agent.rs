@@ -18,10 +18,14 @@ use crate::{
     private::{cli, runtime::Identity},
 };
 
+#[path = "launch_agent/recovery.rs"]
+mod recovery;
 #[path = "launch_agent/update_job.rs"]
 mod update_job;
 
 const LABEL: &str = "com.massrelay.client";
+/// `update::JOURNAL`, in the state directory.
+const UPDATE_JOURNAL: &str = crate::update::JOURNAL;
 /// How long launchd is given to end a job it was told to unload, which includes the runtime's
 /// own ordered stop.
 const STOP_LIMIT: Duration = Duration::from_secs(90);
@@ -275,7 +279,7 @@ impl InstallPlan {
         cli::check_enrolled(&self.shown.dir)?;
         let found = self.confirm(prepare(&self.shown.dir)?)?;
         let log = self.log();
-        let label = format!("{}.install", found.job.label);
+        let label = install_label(&found.job.label);
         let job = update_job::OneShot {
             domain: &found.domain,
             label,
@@ -293,6 +297,191 @@ impl InstallPlan {
         ensure!(found == self.shown, INSTALL_CHANGED);
         Ok(found)
     }
+}
+
+/// The one-shot job that finishes an install queued for the service `label`.
+fn install_label(label: &str) -> String {
+    format!("{label}.install")
+}
+
+/// What a handed-over install records before it replaces the job, so that the previous one
+/// can be put back after the process that replaced it was killed or the machine restarted.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Saved {
+    domain: String,
+    service: String,
+    plist: PathBuf,
+    /// The property list found, if any, and the one the install writes.
+    previous: Option<Vec<u8>>,
+    written: Vec<u8>,
+    loaded: bool,
+    /// Whether launchd held the job disabled, enabled, or neither, as `print-disabled` says.
+    disabled: Option<bool>,
+}
+
+impl Saved {
+    #[cfg(test)]
+    pub fn example() -> Self {
+        Self {
+            domain: "gui/501".into(),
+            service: "gui/501/com.massrelay.client".into(),
+            plist: "/agents/com.massrelay.client.plist".into(),
+            previous: Some(b"previous".to_vec()),
+            written: b"written".to_vec(),
+            loaded: true,
+            disabled: Some(false),
+        }
+    }
+}
+
+/// What launchd's `print-disabled` output says of `label`: `Some(true)` when it is disabled.
+fn disabled_state(printed: &str, label: &str) -> Option<bool> {
+    let key = format!("\"{label}\"");
+    printed.lines().find_map(|line| {
+        let (name, state) = line.trim().split_once("=>")?;
+        if name.trim() != key {
+            return None;
+        }
+        match state.trim() {
+            "disabled" | "true" => Some(true),
+            "enabled" | "false" => Some(false),
+            _ => None,
+        }
+    })
+}
+
+impl InstallPlan {
+    /// What `Saved` records of this plan, with whether launchd holds the job disabled now.
+    pub fn saved(&self) -> Result<Saved> {
+        let Prepared {
+            job,
+            domain,
+            service,
+            loaded,
+            previous,
+            contents,
+            ..
+        } = &self.shown;
+        let printed = tool("/bin/launchctl", &["print-disabled", domain])?;
+        ensure!(
+            printed.success,
+            "read whether launchd holds {} disabled",
+            job.label
+        );
+        Ok(Saved {
+            domain: domain.clone(),
+            service: service.clone(),
+            plist: job.plist.clone(),
+            previous: previous.as_ref().map(|plist| plist.contents.clone()),
+            written: contents.clone().into_bytes(),
+            loaded: loaded.is_some(),
+            disabled: disabled_state(&printed.stdout, &job.label),
+        })
+    }
+}
+
+/// Put back the job `saved` records for the profile in `dir`, loaded if it was and held
+/// disabled if it was, counting a load only once `serves` finds it answering. A previous job
+/// that is in place and answers already is left running. Refuses a property list that is
+/// neither the one replaced nor the one written.
+pub fn restore(
+    dir: &Path,
+    saved: &Saved,
+    serves: &dyn Fn(Option<&Path>) -> Result<()>,
+) -> Result<()> {
+    let run = |command: &mut Command, action: &str| checked(command, action).map(drop);
+    restore_with(&Job::for_profile(dir)?, saved, &run, STOP_LIMIT, serves)
+}
+
+/// `restore` of the profile whose job is `job`.
+fn restore_with(
+    job: &Job,
+    saved: &Saved,
+    run: Run,
+    stop_limit: Duration,
+    serves: &dyn Fn(Option<&Path>) -> Result<()>,
+) -> Result<()> {
+    ensure!(
+        saved.plist == job.plist && saved.service == format!("{}/{}", saved.domain, job.label),
+        "the install record names another job than this profile's; it was left as it is"
+    );
+    let found = read_plist(&saved.plist)?;
+    ensure!(
+        found.as_deref() == Some(&saved.written[..]) || found == saved.previous,
+        "{} is neither the LaunchAgent the interrupted install replaced nor the one it wrote, \
+         so it was left as it is",
+        saved.plist.display()
+    );
+    let settled = found == saved.previous && saved.loaded && serves(None).is_ok();
+    if !settled {
+        reload_saved(saved, run, stop_limit, serves)?;
+    }
+    // Loading needs the job enabled; what launchd held for the next login is put back after.
+    match saved.disabled {
+        Some(true) => run(
+            &mut launchctl("disable", &saved.service),
+            "disable the LaunchAgent",
+        )?,
+        Some(false) if !saved.loaded => run(
+            &mut launchctl("enable", &saved.service),
+            "enable the LaunchAgent",
+        )?,
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Unload whatever launchd has under the job's name, put the saved property list back and
+/// load it if it was loaded.
+fn reload_saved(
+    saved: &Saved,
+    run: Run,
+    stop_limit: Duration,
+    serves: &dyn Fn(Option<&Path>) -> Result<()>,
+) -> Result<()> {
+    let present = || {
+        let mut print = launchctl("print", &saved.service);
+        run(&mut print, "look for the LaunchAgent").is_ok()
+    };
+    if present() {
+        run(
+            &mut launchctl("bootout", &saved.service),
+            "unload the LaunchAgent",
+        )?;
+        let deadline = Instant::now() + stop_limit;
+        while present() {
+            ensure!(
+                Instant::now() < deadline,
+                "launchd still has {} after {} seconds",
+                saved.service,
+                stop_limit.as_secs()
+            );
+            thread::sleep(Duration::from_millis(100));
+        }
+    }
+    let directory = saved.plist.parent().context("the LaunchAgents directory")?;
+    match &saved.previous {
+        Some(previous) => {
+            stage(directory, previous)?.persist(&saved.plist)?;
+        }
+        None => match fs::remove_file(&saved.plist) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        },
+    }
+    if saved.loaded {
+        run(
+            &mut launchctl("enable", &saved.service),
+            "enable the LaunchAgent",
+        )?;
+        run(
+            launchctl("bootstrap", &saved.domain).arg(&saved.plist),
+            "load the LaunchAgent",
+        )?;
+        serves(None).context("the restored service did not come up")?;
+    }
+    Ok(())
 }
 
 /// Runs a command to its end, failing unless it succeeds. Says what it was for.
@@ -850,11 +1039,21 @@ impl Managed {
     }
 
     pub(crate) fn verify_update_worker(&self) -> Result<()> {
-        let target = format!("{}/{}", self.domain, self.update_label());
+        self.verify_worker(&self.update_label(), "update")
+    }
+
+    /// Require this process to be the job `InstallPlan::queue` loads, which no session
+    /// reaches: a variable alone can be set in any shell.
+    pub(crate) fn verify_install_worker(&self) -> Result<()> {
+        self.verify_worker(&install_label(&self.job.label), "install")
+    }
+
+    fn verify_worker(&self, label: &str, what: &str) -> Result<()> {
+        let target = format!("{}/{label}", self.domain);
         let printed = bounded(&mut launchctl("print", &target))?;
         ensure!(
             printed.success && job_pid(&printed.stdout) == Some(std::process::id()),
-            "could not verify that launchd is running this update as {target}. Nothing was changed"
+            "could not verify that launchd is running this {what} as {target}. Nothing was changed"
         );
         Ok(())
     }
@@ -863,7 +1062,7 @@ impl Managed {
     /// service starts, as a launchd job of its own, which outlives the calling command and
     /// its shell. At most one such job runs at a time. Returns what to tell the person who
     /// asked: whether it was started or was already under way, and how to follow it.
-    pub fn queue_update(&self, program: &Path) -> Result<String> {
+    pub fn queue_update(&self, program: &Path, active: &str) -> Result<String> {
         ensure!(
             crate::update::Service::launches(self, program)?,
             "the service {} is not set up to start {} for this profile. Run 'massrelay \
@@ -887,12 +1086,226 @@ impl Managed {
         update_job::OneShot {
             domain: &self.domain,
             label: self.update_label(),
-            command: update_job::Command::Update,
+            command: update_job::Command::Update { active },
             program,
             dir: &self.dir,
             log: &self.job.update_log,
         }
         .queue(&|args| bounded(Command::new("/bin/launchctl").args(args)))
+    }
+}
+
+impl Managed {
+    fn recovery_label(&self) -> String {
+        recovery::label(&self.job.label)
+    }
+
+    fn recovery_plist(&self) -> PathBuf {
+        self.job
+            .plist
+            .with_file_name(format!("{}.plist", self.recovery_label()))
+    }
+
+    /// Require that launchd runs this process as the profile's recovery job.
+    pub(crate) fn verify_recovery_worker(&self) -> Result<()> {
+        let target = format!("{}/{}", self.domain, self.recovery_label());
+        let printed = bounded(&mut launchctl("print", &target))?;
+        ensure!(
+            printed.success && job_pid(&printed.stdout) == Some(std::process::id()),
+            "could not verify that launchd is running this update as {target}. Nothing was changed"
+        );
+        Ok(())
+    }
+
+    /// Register `helper` to take up an unfinished update of this profile, at every login and
+    /// whenever it ends while the update journal or `intent` exists, and start it now. The
+    /// job is loaded from `LaunchAgents`. A loaded job with other contents is replaced only
+    /// while it is not running. `helper` and `intent` should be the same paths every time.
+    pub(crate) fn arm_recovery(&self, helper: &Path, intent: &Path) -> Result<()> {
+        let label = self.recovery_label();
+        let plist = self.recovery_plist();
+        let target = format!("{}/{label}", self.domain);
+        let journal = self.dir.join(UPDATE_JOURNAL);
+        let contents = recovery::render(&label, helper, &self.dir, &[&journal, intent])?;
+        update_job::check_job_path(&plist)?;
+        let matches_path = |printed: &str| {
+            printed
+                .lines()
+                .any(|line| line.trim() == format!("path = {}", plist.display()))
+        };
+        let current = read_plist(&plist)?;
+        if current.as_deref() != Some(contents.as_bytes()) {
+            if let Some(printed) = self.loaded_as(&target)? {
+                ensure!(
+                    matches_path(&printed) && job_pid(&printed).is_none(),
+                    "{target} runs with another helper, so it was not changed. Nothing was \
+                     changed"
+                );
+                let removed = bounded(&mut launchctl("bootout", &target))?;
+                ensure!(
+                    removed.success,
+                    "unload {target} failed: {}",
+                    crate::visible(removed.stderr.trim())
+                );
+            }
+            let directory = plist.parent().context("the LaunchAgents directory")?;
+            stage(directory, contents.as_bytes())?
+                .persist(&plist)
+                .with_context(|| format!("save {}", plist.display()))?;
+            update_job::check_job_path(&plist)?;
+        }
+        if self.loaded_as(&target)?.is_none() {
+            let mut command = launchctl("bootstrap", &self.domain);
+            command.arg(&plist);
+            let loaded = bounded(&mut command)?;
+            ensure!(
+                loaded.success,
+                "load {target} failed: {}",
+                crate::visible(loaded.stderr.trim())
+            );
+        }
+        let printed = self
+            .loaded_as(&target)?
+            .with_context(|| format!("launchd did not load {target}"))?;
+        ensure!(
+            matches_path(&printed)
+                && job_arguments(&printed).is_some_and(|args| {
+                    args.ends_with(&[
+                        helper.display().to_string(),
+                        "--state-dir".into(),
+                        self.dir.display().to_string(),
+                        "update".into(),
+                    ])
+                }),
+            "launchd has {target} from another file. Nothing was changed"
+        );
+        // Without `-k`, a job that already runs is left running.
+        let started = bounded(&mut launchctl("kickstart", &target))?;
+        ensure!(
+            started.success,
+            "start {target} failed: {}",
+            crate::visible(started.stderr.trim())
+        );
+        Ok(())
+    }
+
+    /// The recovery job stays: launchd keeps it alive only while there is an update to
+    /// recover. Refuses while the journal exists. `uninstall` removes it.
+    pub(crate) fn disarm_recovery(&self) -> Result<()> {
+        ensure!(
+            !self.dir.join(UPDATE_JOURNAL).try_exists()?,
+            "the update is unfinished, so its recovery stays registered"
+        );
+        Ok(())
+    }
+
+    fn loaded_as(&self, target: &str) -> Result<Option<String>> {
+        let printed = bounded(&mut launchctl("print", target))?;
+        Ok(printed.success.then_some(printed.stdout))
+    }
+
+    /// Whether `printed` shows launchd running `program` for this profile as `pid`, from a
+    /// property list that still says so.
+    fn runs_as(&self, printed: &str, program: &Path, pid: u32) -> Result<bool> {
+        let expected = [
+            path_text(program)?,
+            "--state-dir",
+            path_text(&self.dir)?,
+            "run",
+        ];
+        let begins = |arguments: &[String]| {
+            arguments.len() >= expected.len() && arguments.iter().zip(expected).all(|(a, b)| a == b)
+        };
+        Ok(job_arguments(printed).is_some_and(|loaded| begins(&loaded))
+            && job_pid(printed) == Some(pid))
+    }
+
+    /// The job is loaded from its plist, into this login domain, by this account. What can
+    /// still prevent a rollback is a session that is gone, or the job being disabled.
+    pub(crate) fn rollback_controllable(&self) -> Result<()> {
+        check_session(&self.domain, &tool)?;
+        read_plist(&self.job.plist)?.context("the LaunchAgent's property list was removed")?;
+        let listed = tool("/bin/launchctl", &["print-disabled", &self.domain])?;
+        ensure!(
+            listed.success,
+            "launchctl print-disabled {} failed: {}",
+            self.domain,
+            crate::visible(listed.stderr.trim())
+        );
+        let entry = format!("\"{}\" => ", self.job.label);
+        let disabled = listed.stdout.lines().any(|line| {
+            line.trim()
+                .strip_prefix(&entry)
+                .is_some_and(|value| matches!(value.trim(), "disabled" | "true"))
+        });
+        ensure!(
+            !disabled,
+            "launchd has {} disabled, so it could not start the previous release again if the \
+             new one failed. Nothing was changed",
+            self.job.label
+        );
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Managed {
+    /// A stamp naming the one incarnation of the service that launchd runs as `pid` now.
+    pub(crate) fn failed_candidate_identity(&self, pid: u32) -> Result<String> {
+        let start =
+            recovery::start_of(pid)?.with_context(|| format!("there is no process {pid}"))?;
+        let printed = self
+            .loaded()?
+            .context("launchd has not loaded the service")?;
+        ensure!(
+            job_pid(&printed) == Some(pid),
+            "process {pid} is not the process of {}",
+            self.job.label
+        );
+        ensure!(
+            recovery::start_of(pid)? == Some(start),
+            "process {pid} ended while it was identified"
+        );
+        Ok(recovery::Stamp {
+            boot: recovery::boot_id()?,
+            pid,
+            start,
+        }
+        .to_string())
+    }
+
+    /// End the incarnation `stamp` names, and only it. One of an earlier boot is stopped.
+    pub(crate) fn stop_failed_candidate_stamped(&self, program: &Path, stamp: &str) -> Result<()> {
+        let stamp: recovery::Stamp = stamp.parse()?;
+        if stamp.boot != recovery::boot_id()? {
+            return Ok(());
+        }
+        self.stop(program, stamp.pid, Some(stamp.start))
+    }
+
+    /// Signals the process, never the job, which stays loaded for `KeepAlive` to start again.
+    fn stop(&self, program: &Path, pid: u32, expected: Option<recovery::Start>) -> Result<()> {
+        let process = recovery::Process {
+            start: &recovery::start_of,
+            signal: &recovery::kill,
+        };
+        let is_job = || -> Result<bool> {
+            let starts = crate::update::Service::launches(self, program)?;
+            Ok(starts
+                && match self.loaded()? {
+                    Some(printed) => self.runs_as(&printed, program, pid)?,
+                    None => false,
+                })
+        };
+        recovery::stop_verified(
+            &process,
+            pid,
+            expected,
+            recovery::EXIT_TIMEOUT,
+            crate::update::MANAGER_LIMIT,
+            &is_job,
+        )
+        .map(drop)
     }
 }
 
@@ -938,6 +1351,70 @@ fn bounded(command: &mut Command) -> Result<crate::update::Finished> {
 }
 
 impl crate::update::Service for Managed {
+    fn arm_recovery(&self, helper: &Path, intent: &Path) -> Result<()> {
+        Managed::arm_recovery(self, helper, intent)
+    }
+
+    fn verify_recovery_worker(&self) -> Result<()> {
+        Managed::verify_recovery_worker(self)
+    }
+
+    fn disarm_recovery(&self) -> Result<()> {
+        Managed::disarm_recovery(self)
+    }
+
+    fn recovery_worker_pid(&self) -> Result<u32> {
+        let target = format!("{}/{}", self.domain, self.recovery_label());
+        let printed = bounded(&mut launchctl("print", &target))?;
+        ensure!(printed.success, "read the recovery worker's PID");
+        Ok(job_pid(&printed.stdout).unwrap_or(0))
+    }
+
+    fn remove_recovery(&self, helper: &Path, intent: &Path) -> Result<()> {
+        let plist = self.recovery_plist();
+        let Some(contents) = read_plist(&plist)? else {
+            return Ok(());
+        };
+        let label = self.recovery_label();
+        let journal = self.dir.join(UPDATE_JOURNAL);
+        let expected = recovery::render(&label, helper, &self.dir, &[&journal, intent])?;
+        ensure!(
+            contents == expected.as_bytes(),
+            "{} is not this profile's recovery job",
+            plist.display()
+        );
+        let target = format!("{}/{label}", self.domain);
+        if let Some(printed) = self.loaded_as(&target)? {
+            ensure!(
+                printed
+                    .lines()
+                    .any(|line| line.trim() == format!("path = {}", plist.display())),
+                "launchd loaded {target} from another file"
+            );
+            let unloaded = bounded(&mut launchctl("bootout", &target))?;
+            ensure!(
+                unloaded.success,
+                "unload {target}: {}",
+                crate::visible(unloaded.stderr.trim())
+            );
+        }
+        fs::remove_file(&plist).with_context(|| format!("remove {}", plist.display()))
+    }
+
+    fn rollback_controllable(&self) -> Result<()> {
+        Managed::rollback_controllable(self)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn failed_candidate_identity(&self, pid: u32) -> Result<String> {
+        Managed::failed_candidate_identity(self, pid)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn stop_failed_candidate_stamped(&self, program: &Path, stamp: &str) -> Result<()> {
+        Managed::stop_failed_candidate_stamped(self, program, stamp)
+    }
+
     fn label(&self) -> String {
         self.job.label.clone()
     }
@@ -1204,6 +1681,75 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "loads a disposable job in the macOS login domain"]
+    fn launchd_restarts_a_recovery_job_with_a_pending_intent() -> Result<()> {
+        use crate::update::Service as _;
+        use std::{
+            os::unix::fs::PermissionsExt as _,
+            thread,
+            time::{Duration, Instant},
+        };
+
+        let temp = tempfile::tempdir()?;
+        let dir = temp.path().canonicalize()?;
+        let managed = Managed {
+            job: Job::new(&dir, &dir, None)?,
+            dir: dir.clone(),
+            domain: bounded_domain()?,
+        };
+        fs::create_dir_all(
+            managed
+                .job
+                .plist
+                .parent()
+                .context("LaunchAgents directory")?,
+        )?;
+        let helper = dir.join("recovery helper");
+        fs::write(&helper, "#!/bin/sh\nexec /bin/sleep 600\n")?;
+        fs::set_permissions(&helper, fs::Permissions::from_mode(0o700))?;
+        let intent = dir.join("pending");
+        fs::write(&intent, "")?;
+        let target = format!("{}/{}", managed.domain, managed.recovery_label());
+        ensure!(
+            managed.loaded_as(&target)?.is_none(),
+            "fixture already loaded"
+        );
+        struct Unload(String);
+        impl Drop for Unload {
+            fn drop(&mut self) {
+                let _ = unload(&self.0);
+            }
+        }
+        let _unload = Unload(target.clone());
+        managed.arm_recovery(&helper, &intent)?;
+        let wait_for_pid = |different_from| -> Result<u32> {
+            let deadline = Instant::now() + crate::update::MANAGER_LIMIT;
+            loop {
+                let pid = managed.recovery_worker_pid()?;
+                if pid != 0 && pid != different_from {
+                    return Ok(pid);
+                }
+                ensure!(
+                    Instant::now() < deadline,
+                    "{target} did not start a recovery worker"
+                );
+                thread::sleep(Duration::from_millis(100));
+            }
+        };
+        let first = wait_for_pid(0)?;
+        checked(
+            Command::new("/bin/launchctl").args(["kill", "SIGKILL", &target]),
+            "interrupt the disposable recovery worker",
+        )?;
+        wait_for_pid(first)?;
+        fs::remove_file(&intent)?;
+        managed.remove_recovery(&helper, &intent)?;
+        assert!(managed.loaded_as(&target)?.is_none());
+        assert!(!managed.recovery_plist().exists());
+        Ok(())
+    }
+
+    #[test]
     fn launch_agent_records_the_profile_and_preserves_special_characters() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let home = temp.path().join("A & B");
@@ -1433,6 +1979,124 @@ mod plan_tests {
         };
         assert!(carried(&foreground).is_err());
         assert!(launchd.borrow().changes.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn launchd_names_a_job_disabled_only_when_it_says_so() {
+        let printed = "disabled services = {\n\t\"com.massrelay.client\" => disabled\n\t\
+                       \"com.massrelay.client.x\" => enabled\n\t\"com.other\" => true\n}\n";
+        assert_eq!(disabled_state(printed, "com.massrelay.client"), Some(true));
+        assert_eq!(
+            disabled_state(printed, "com.massrelay.client.x"),
+            Some(false)
+        );
+        assert_eq!(disabled_state(printed, "com.other"), Some(true));
+        assert_eq!(disabled_state(printed, "com.massrelay"), None);
+        assert_eq!(disabled_state("", "com.massrelay.client"), None);
+    }
+
+    #[test]
+    fn an_interrupted_install_is_put_back_loaded_and_disabled_as_it_was() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let dir = temp.path().join("profile");
+        let job = Job::new(temp.path(), &dir, None)?;
+        fs::create_dir_all(job.plist.parent().unwrap())?;
+        let saved = Saved {
+            domain: "gui/501".into(),
+            service: format!("gui/501/{}", job.label),
+            plist: job.plist.clone(),
+            previous: Some(b"<previous/>".to_vec()),
+            written: b"<replacement/>".to_vec(),
+            loaded: true,
+            disabled: Some(true),
+        };
+        // Restore over `found`, with launchd holding the job when `loaded`, and a service that
+        // answers only while the property list on disk is one of `answering`.
+        let restore = |saved: &Saved, found: Option<&[u8]>, loaded: bool, answering: &[&[u8]]| {
+            match found {
+                Some(found) => fs::write(&job.plist, found)?,
+                None => drop(fs::remove_file(&job.plist)),
+            }
+            let asked = RefCell::new((loaded, Vec::new()));
+            let run = |command: &mut Command, _: &str| {
+                let verb = command
+                    .get_args()
+                    .next()
+                    .and_then(|verb| verb.to_str())
+                    .context("no verb")?
+                    .to_owned();
+                let (loaded, commands) = &mut *asked.borrow_mut();
+                commands.push(verb.clone());
+                match verb.as_str() {
+                    "enable" | "disable" => {}
+                    "print" => ensure!(*loaded, "not loaded"),
+                    "bootout" => *loaded = false,
+                    "bootstrap" => *loaded = true,
+                    other => bail!("unexpected {other}"),
+                }
+                Ok(())
+            };
+            let serves = |_: Option<&Path>| {
+                asked.borrow_mut().1.push("serves".into());
+                let contents = fs::read(&job.plist)?;
+                ensure!(answering.contains(&&contents[..]), "nothing answers");
+                Ok(())
+            };
+            let result = restore_with(&job, saved, &run, Duration::from_secs(5), &serves)
+                .map_err(|error| format!("{error:#}"));
+            let (loaded, commands) = asked.into_inner();
+            anyhow::Ok((result, commands, loaded, read_plist(&job.plist)?))
+        };
+        let previous = saved.previous.as_deref().unwrap();
+
+        // Killed with the replacement loaded, or after a login that loaded it.
+        let (result, asked, loaded, left) =
+            restore(&saved, Some(&saved.written), true, &[previous])?;
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(
+            asked,
+            [
+                "print",
+                "bootout",
+                "print",
+                "enable",
+                "bootstrap",
+                "serves",
+                "disable"
+            ]
+        );
+        assert!(loaded);
+        assert_eq!(left.as_deref(), Some(previous));
+
+        // Already back and answering: only the override launchd held is put back.
+        let (result, asked, _, _) = restore(&saved, Some(previous), true, &[previous])?;
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(asked, ["serves", "disable"]);
+
+        // A restored job that does not answer is not counted.
+        let (result, _, _, left) = restore(&saved, Some(&saved.written), true, &[])?;
+        assert!(result.unwrap_err().contains("did not come up"));
+        assert_eq!(left.as_deref(), Some(previous));
+
+        // Someone else's property list is left alone.
+        let (result, asked, loaded, left) = restore(&saved, Some(b"<other/>"), true, &[])?;
+        assert!(result.unwrap_err().contains("left as it is"));
+        assert!(asked.is_empty() && loaded);
+        assert_eq!(left.as_deref(), Some(&b"<other/>"[..]));
+
+        // One the install wrote where there was none is unloaded and removed.
+        let fresh = Saved {
+            previous: None,
+            loaded: false,
+            disabled: None,
+            ..saved.clone()
+        };
+        let (result, asked, loaded, left) = restore(&fresh, Some(&saved.written), true, &[])?;
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(asked, ["print", "bootout", "print"]);
+        assert!(!loaded);
+        assert_eq!(left, None);
         Ok(())
     }
 
