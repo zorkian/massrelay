@@ -542,14 +542,7 @@ pub(super) async fn run(state_dir: &Path) -> Result<i32> {
             journal.failed_candidate = recorded_candidate(&dir, &intent);
             journal.record(&state_dir, Phase::Switching)?;
         }
-        let result = recover_locked(
-            host.as_ref(),
-            &state_dir,
-            staging,
-            journal,
-            timing,
-            interrupt.as_ref(),
-        )?;
+        let result = recover_locked(host.as_ref(), &state_dir, staging, journal, timing)?;
         // recover_locked consumed the staging lock. Retake it before
         // disarming so this worker cannot erase a newer updater's intent.
         if let Ok(_closed) = Staging::open(&intent.installed, &state_dir, &|path| {

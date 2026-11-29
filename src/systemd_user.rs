@@ -267,8 +267,8 @@ impl InstallPlan {
 
     /// Install and start the service, if what it would replace and write is still as it was
     /// shown. Returns the canonical state directory the service was installed for.
-    pub fn apply(self) -> Result<PathBuf> {
-        self.perform(None)
+    pub fn apply(self, serves: &dyn Fn(Option<&Path>) -> Result<()>) -> Result<PathBuf> {
+        self.perform(Some(serves))
     }
 
     fn perform(self, serves: Verify) -> Result<PathBuf> {

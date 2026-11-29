@@ -57,17 +57,11 @@
 //! open is refused with `Refusal::Stopping`, and the membership gate is
 //! closed (no read, handoff, apply or record).
 //!
-//! `Owner::hold_if_idle` is the updater's ordering point. Under the registry
-//! lock it checks that no authorization, session or exposure is registered
-//! and, only then, closes admission: until the returned `AdmissionHold` is
-//! dropped, no exchange starts or commits, no service opens and no exposure
-//! is registered (each is refused with `Refusal::Stopping`). Decisions,
-//! cutoffs and grant changes still apply. Unlike `retire`, a hold is undone
-//! by dropping it, so a device whose updater went away serves again.
-//! `AdmissionHold::retire` is the only way a hold becomes a stop: under the
-//! same lock it checks that this hold is still the registry's and that the
-//! registry is still empty, and only then moves the owner to stopping. A hold
-//! that lapsed or was replaced retires nothing.
+//! `Owner::hold_admission` closes the registry to new exchanges, service opens
+//! and exposures. During an update, existing sessions stay live until the updater
+//! commits. For compatibility, the idle-only hold closes admission only when the
+//! registry is empty. Dropping either hold reopens admission. `AdmissionHold::retire`
+//! commits under the same lock and refuses an expired or replaced hold.
 //!
 //! A cutoff persists the local cutoff first (only its failure fails the
 //! call), flags every session under the registry lock, then saves the
@@ -527,7 +521,13 @@ impl Owner {
     /// step under the registry lock, so a session either registered first
     /// (and this reports it) or is refused afterwards. Admission reopens when
     /// the hold is dropped.
+    #[cfg(test)]
     pub fn hold_if_idle(&self) -> Result<AdmissionHold, Activity> {
+        self.hold_admission(false)
+    }
+
+    /// With explicit force consent, keep existing sessions alive until commit.
+    pub fn hold_admission(&self, force: bool) -> Result<AdmissionHold, Activity> {
         let mut reg = self.sessions.inner.lock().expect("sessions lock");
         let activity = Activity {
             connections: reg.entries.values().filter(|e| e.service.is_none()).count(),
@@ -535,7 +535,9 @@ impl Owner {
             held: reg.hold.is_some(),
             stopping: reg.stopping.is_some(),
         };
-        if activity.held || activity.stopping || !reg.entries.is_empty() || !reg.holders.is_empty()
+        if activity.held
+            || activity.stopping
+            || (!force && (!reg.entries.is_empty() || !reg.holders.is_empty()))
         {
             return Err(activity);
         }
@@ -547,6 +549,7 @@ impl Owner {
             sessions: self.sessions.clone(),
             id,
             flag,
+            force,
         })
     }
 
@@ -637,7 +640,7 @@ struct Registry {
     /// Set once by `Owner::retire`; never cleared.
     stopping: Option<String>,
     /// The admission hold of a pending update, and the flag that tells its
-    /// holder the owner retired (see `Owner::hold_if_idle`).
+    /// holder the owner retired (see `Owner::hold_admission`).
     hold: Option<(u64, Arc<Flag>)>,
     /// Live exposures only (never persisted), and their holders by instance.
     exposed: Grants,
@@ -746,17 +749,19 @@ pub struct Activity {
     pub stopping: bool,
 }
 
-/// Closed admission on an idle registry (see `Owner::hold_if_idle`).
+/// Closed admission for an update (see `Owner::hold_admission`).
 /// Dropping it reopens admission, unless the owner retired meanwhile.
 pub struct AdmissionHold {
     sessions: Arc<Sessions>,
     id: u64,
     flag: Arc<Flag>,
+    force: bool,
 }
 
 impl AdmissionHold {
     /// Permanently retire the owner, as `Owner::retire` does, if and only if
-    /// this hold is still in force on an empty, running registry. The check
+    /// this hold is still in force on a running registry. Without force, the
+    /// registry must also be empty. The check
     /// and the transition are one step under the registry lock. Returns
     /// whether this call retired the owner.
     pub fn retire(&self, why: &str) -> bool {
@@ -765,7 +770,10 @@ impl AdmissionHold {
             Err(poisoned) => poisoned.into_inner(),
         };
         let held = reg.hold.as_ref().is_some_and(|(id, _)| *id == self.id);
-        if !held || reg.stopping.is_some() || !reg.entries.is_empty() || !reg.holders.is_empty() {
+        if !held
+            || reg.stopping.is_some()
+            || (!self.force && (!reg.entries.is_empty() || !reg.holders.is_empty()))
+        {
             return false;
         }
         reg.stopping = Some(why.into());

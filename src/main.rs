@@ -204,14 +204,18 @@ enum Command {
         #[arg(long)]
         force: bool,
     },
-    /// Update this device's installed background service to the latest release, once it is idle.
+    /// Update this device's installed background service to the latest release.
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     #[command(
-        after_help = "Queues a worker that checks the latest public release, then waits until no connection or \
-                      temporary exposure is live before restarting the service on the new version. \
-                      If the new version fails its startup check, the worker attempts to restore the previous one."
+        after_help = "Queues a worker that verifies the replacement and arms recovery before switching. \
+                      Active connections and temporary exposures end at the switch. \
+                      If verification fails after the switch, the worker attempts to restore the previous version."
     )]
-    Update,
+    Update {
+        /// Accept the standard update behavior, which disconnects active sessions at the switch.
+        #[arg(long)]
+        force: bool,
+    },
     /// Check that this program can serve this profile. Run by 'massrelay update' on a download.
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     #[command(hide = true)]
@@ -400,7 +404,7 @@ async fn execute(cli: Cli) -> Result<i32> {
             background_service::control(&dir, ServiceAction::Stop)?;
         }
         #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-        Command::Update => return update::run(&dir).await,
+        Command::Update { .. } => return update::run(&dir).await,
         #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         Command::UpdateSelfCheck => return update::self_check(&dir).await,
         #[cfg(windows)]

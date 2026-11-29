@@ -3240,6 +3240,42 @@ mod pairing {
     }
 
     #[test]
+    fn a_forced_update_ends_sessions_and_exposures_only_on_commit() {
+        let (_network, alice, bob, _carol) = three();
+        let (oa, ob) = (owner(&alice), owner(&bob));
+        let (pa, pb) = (
+            Peers::new(&alice.dev, &oa).unwrap(),
+            Peers::new(&bob.dev, &ob).unwrap(),
+        );
+        approve_both(&pa, &alice, &pb, &bob);
+        let (_aa, ab) = pair(&pa, &alice, &pb, &bob);
+        pb.grant(&alice.ep, tcp(9001)).unwrap();
+        let session = pb.open(&ab, tcp(9001)).unwrap();
+        let exposure = pb.expose(&alice.ep, tcp(9002), None).unwrap();
+
+        let hold = ob.hold_admission(true).ok().unwrap();
+        assert!(ob.hold_admission(true).err().unwrap().held);
+        assert!(session.status().is_ok());
+        assert!(exposure.cancelled().is_none());
+        assert_eq!(
+            refused(pb.expose(&alice.ep, tcp(9003), None)),
+            Refusal::Stopping
+        );
+        drop(hold);
+
+        assert_eq!(ob.update_hold_state(), Some(false));
+        assert!(session.status().is_ok());
+        assert!(exposure.cancelled().is_none());
+
+        let hold = ob.hold_admission(true).ok().unwrap();
+        assert!(hold.retire("forced update"));
+        assert!(ab.status().is_err());
+        assert!(session.status().is_err());
+        assert!(exposure.cancelled().is_some());
+        assert_eq!(ob.update_hold_state(), None);
+    }
+
+    #[test]
     fn an_exchange_racing_an_update_hold_never_registers_under_it() {
         let (_n, alice, bob, _carol) = three();
         let (oa, ob) = (owner(&alice), owner(&bob));
@@ -4214,9 +4250,10 @@ mod service {
         let (a, b) = (start(&n, &alice, false).await, start(&n, &bob, true).await);
         authorize(&a, &b, &[Service::Shell]).await;
 
+        b.node.watch_startup_arrivals([a.ep]);
         let mut old = open(&a, &b, Service::Shell).await;
         assert!(matches!(old.reply, ServiceReply::Ready));
-        let mut watch = b.node.watch_arrivals([a.ep].into());
+        let mut watch = b.node.watch_arrivals([a.ep].into(), |_, _| false);
         wire::frame(&mut old.tx, &[DATA, b':', b'\n'])
             .await
             .unwrap();
@@ -4229,6 +4266,17 @@ mod service {
             tokio::time::timeout(Duration::ZERO, watch.arrived())
                 .await
                 .is_err()
+        );
+
+        // The maintenance verifier can begin after the early shell closes.
+        let state = b.node.pairing_state().unwrap();
+        let pairing = state.peer(&a.ep).unwrap().pairing.unwrap();
+        let mut startup = b.node.watch_arrivals([a.ep].into(), |_, generation| {
+            generation == pairing.generation
+        });
+        assert_eq!(
+            tokio::time::timeout(T, startup.arrived()).await.unwrap(),
+            (a.ep, Arrival::Shell)
         );
 
         let mut reset = open(&a, &b, Service::Shell).await;
@@ -4287,7 +4335,7 @@ mod service {
             Arc::new(move |_| Some(destination.clone())),
         ));
         tokio::spawn(a.node.clone().accept_loop(a.endpoint.clone()));
-        let mut watch = b.node.watch_arrivals([a.ep].into());
+        let mut watch = b.node.watch_arrivals([a.ep].into(), |_, _| false);
         tokio::time::timeout(T, b.node.request_callback(&b.endpoint, addr(&a.endpoint)))
             .await
             .unwrap()
@@ -7246,7 +7294,7 @@ mod runtime {
     /// retirement ever ends it: the service the updater is given cannot be stopped.
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "opens loopback UDP/TCP sockets and a native PTY"]
-    async fn an_update_preserves_a_live_shell_then_switches_and_reverts_a_wrong_program() {
+    async fn an_update_switches_with_a_live_shell_and_reverts_a_wrong_program() {
         let n = net();
         let book = Book::default();
         let (alice, bob, ra, rb) = shell_pair(&n, &book, rt::HOLD_LEASE).await;
@@ -7285,25 +7333,25 @@ mod runtime {
             (task, installed)
         };
 
-        // A live shell: the update waits, the program stays, the shell keeps working.
-        let (mut sh, r, life) = shell_to(&alice, "bob").await;
-        assert_eq!(r, ControlReply::Shell);
+        // Keep a shell open throughout the switch and prove it had been live.
+        let (sh, reply, life) = shell_to(&alice, "bob").await;
+        assert_eq!(reply, ControlReply::Shell);
+        assert!(
+            service
+                .running
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .live_sessions()
+                > 0
+        );
         let (task, installed) = switch("old program", "new program", version);
-        tokio::time::sleep(Duration::from_secs(1)).await;
-        assert!(!task.is_finished());
-        assert_eq!(std::fs::read(&installed).unwrap(), b"old program");
-        assert!(service.ended.lock().unwrap().is_empty());
-        let (code, out) = finish_shell(&mut sh, b"\x01printf 'kept_%s\\n' alive; exit 4\r").await;
-        assert_eq!(code, 4);
-        assert!(out.contains("kept_alive"), "{out}");
-        drop((sh, life));
-
-        // Idle: the program is replaced, the runtime ends itself, and the one that takes
-        // over answers for the same device.
         let (outcome, _root) = tokio::time::timeout(T, task).await.unwrap().unwrap();
         assert_eq!(outcome, Outcome::Updated);
         assert_eq!(std::fs::read(&installed).unwrap(), b"new program");
-        assert_eq!(*service.ended.lock().unwrap(), [0], "it ended itself, idle");
+        assert_eq!(service.ended.lock().unwrap().len(), 1);
+        drop((sh, life));
         let ControlReply::Status(view) = cmd(&bob, ControlRequest::Status).await else {
             panic!("status");
         };
@@ -7327,7 +7375,6 @@ mod runtime {
             "{outcome:?}"
         );
         assert_eq!(std::fs::read(&installed).unwrap(), b"new program");
-        assert!(service.ended.lock().unwrap().iter().all(|live| *live == 0));
         let mut sh = shell_when_admitted(&alice, "bob").await;
         assert_eq!(finish_shell(&mut sh, b"\x01exit 0\r").await.0, 0);
         drop(sh);

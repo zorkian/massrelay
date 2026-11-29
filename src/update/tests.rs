@@ -344,13 +344,6 @@ impl Host for Fake {
         let mut state = self.state.lock().unwrap();
         let process = state.running.clone().context("nothing answers")?;
         ensure!(process.answers, "nothing answers");
-        if process.sessions > 0 {
-            return Ok(Held::Busy {
-                connections: process.sessions,
-                exposures: 0,
-                held: false,
-            });
-        }
         ensure!(!process.held, "another hold is in force");
         state.holds += 1;
         state.running.as_mut().unwrap().held = true;
@@ -575,7 +568,7 @@ fn assert_nothing_was_ended(host: &Fake) {
 /// just-released staging lock for a moment, which a real next run never meets.
 fn recovered(host: &dyn Host, state_dir: &Path) -> Result<String> {
     loop {
-        match recover(host, state_dir, FAST, &Patient) {
+        match recover(host, state_dir, FAST) {
             Err(error) if format!("{error:#}").contains("already working") => {
                 std::thread::sleep(Duration::from_millis(5));
             }
@@ -646,7 +639,7 @@ fn an_idle_service_ends_itself_and_the_staged_program_takes_over() {
 }
 
 #[test]
-fn a_live_session_is_waited_for_and_cancelling_the_wait_changes_nothing() {
+fn cancelling_before_the_switch_preserves_a_live_session() {
     let prepared = prepare("1.0.0", "2.0.0", "1.0.0", "2.0.0", "device");
     let host = fake(&prepared);
     host.state
@@ -916,54 +909,31 @@ fn a_new_program_that_fails_is_replaced_by_the_previous_bytes_and_restarted() {
     }
 }
 
-/// A new program that must go may already serve a peer. It is not ended under that session:
-/// the reversal waits, and giving up the wait leaves the update unfinished, with its journal
-/// and both programs kept, for the next run to complete.
+/// Recovery must finish even if the new program already serves connections.
 #[test]
-fn a_reversal_waits_for_the_new_programs_sessions_and_stays_pending_if_abandoned() {
+fn rollback_can_retire_the_replacement_with_live_sessions() {
     let prepared = prepare("1.0.0", "3.0.0", "1.0.0", "2.0.0", "device");
     let host = fake(&prepared);
-    let state_dir = prepared.state_dir.clone();
     let cancel = Arc::new(Flag::default());
-    let give_up = cancel.clone();
+    let after_switch = cancel.clone();
     {
         let mut state = host.state.lock().unwrap();
         state.busy = Some(("3.0.0".into(), 2));
-        // The operator interrupts once the new program has been committed to.
-        state.on_commit = Some(Box::new(move |_| give_up.0.store(true, Ordering::SeqCst)));
+        state.on_commit = Some(Box::new(move |_| {
+            after_switch.0.store(true, Ordering::SeqCst)
+        }));
     }
     let (outcome, root) = update(&host, prepared, cancel.as_ref());
-    let Outcome::Stranded(what) = &outcome else {
-        panic!("{outcome:?}");
-    };
-    assert!(what.contains("left running"), "{what}");
-    assert!(
-        what.contains(saved(root.path()).to_str().unwrap()),
-        "{what}"
-    );
-    assert_eq!(installed(&host), "3.0.0");
-    {
-        let state = host.state.lock().unwrap();
-        let process = state.running.as_ref().unwrap();
-        assert_eq!((process.version.as_str(), process.sessions), ("3.0.0", 2));
-        assert_eq!(state.retired.len(), 1, "only the previous runtime ended");
-    }
-    assert_eq!(kept(root.path()), (true, true));
-    assert!(saved(root.path()).exists());
-
-    // The next run, once those sessions are over, finishes the reversal.
-    host.state
-        .lock()
-        .unwrap()
-        .running
-        .as_mut()
-        .unwrap()
-        .sessions = 0;
-    let said = recovered(&host, &state_dir).unwrap();
-    assert!(said.contains("restored"), "{said}");
+    assert!(matches!(outcome, Outcome::RolledBack(_)), "{outcome:?}");
     assert_eq!(installed(&host), "1.0.0");
     assert_eq!(running(&host).as_deref(), Some("1.0.0"));
-    assert_nothing_was_ended(&host);
+    let state = host.state.lock().unwrap();
+    assert_eq!(state.retired.len(), 2);
+    assert_eq!(
+        state.retired[1].1, 2,
+        "rollback ended the replacement's sessions"
+    );
+    assert_eq!((state.started_running, state.started_pending), (0, 0));
     assert_eq!(kept(root.path()), (false, false));
 }
 
@@ -1464,7 +1434,7 @@ fn a_journal_that_went_stale_before_the_lock_is_not_acted_on() {
     let prepared = prepare("1.0.0", "2.0.0", "1.0.0", "2.0.0", "device");
     let host = fake(&prepared);
     let state_dir = prepared.state_dir.clone();
-    let error = recover(&host, &state_dir, FAST, &Patient).err().unwrap();
+    let error = recover(&host, &state_dir, FAST).err().unwrap();
     assert!(
         format!("{error:#}").contains("already working"),
         "{error:#}"
@@ -1740,7 +1710,7 @@ mod unix {
         assert_eq!(running(&host).as_deref(), Some("2.0.0"));
         assert_eq!(kept(root.path()), (false, false));
 
-        // The same when nothing was changed at all: a cancelled wait.
+        // The same when nothing was changed at all: cancellation before the switch.
         let prepared = prepare("1.0.0", "2.0.0", "1.0.0", "2.0.0", "device");
         let host = fake(&prepared);
         host.state
@@ -1862,7 +1832,7 @@ mod unix {
         let digest = stage(&client, &release, &staging, &installed)
             .await
             .unwrap();
-        let candidate = staging.candidate();
+        let candidate = staging.file("checking");
         assert!(fs::read(&candidate).unwrap() == program);
         assert_eq!(digest, sha256_file(&candidate).unwrap());
         // Same directory tree as the program, so the swap is a rename on one filesystem.
@@ -2089,6 +2059,70 @@ mod systemd {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs a disposable legacy systemd service with an active paired shell"]
+    async fn a_disposable_legacy_service_switches_with_an_active_peer() {
+        let (Some(state_dir), Some(program), Some(candidate)) = (
+            std::env::var_os("MASSRELAY_ACCEPTANCE_STATE_DIR"),
+            std::env::var_os("MASSRELAY_ACCEPTANCE_PROGRAM"),
+            std::env::var_os("MASSRELAY_ACCEPTANCE_CANDIDATE"),
+        ) else {
+            return;
+        };
+        let (state_dir, program, candidate) = (
+            PathBuf::from(state_dir),
+            PathBuf::from(program),
+            PathBuf::from(candidate),
+        );
+        let profile = state_dir.join(cli::DIR_NAME);
+        let host = live(&state_dir).unwrap();
+        assert_ne!(host.service().label(), "massrelay-client.service");
+        let prior = identify(&profile).await.unwrap();
+        assert!(!supports_live_handoff(&prior.version));
+        assert_eq!(prior.executable.as_deref(), program.to_str());
+        let peers = access_peers(&state_dir).await.unwrap();
+        assert!(!peers.active.is_empty(), "a paired shell must stay open");
+        let version = program_version(&candidate).unwrap();
+        let (staging, mut journal) = stage_update(
+            host.as_ref(),
+            &state_dir,
+            &program,
+            &prior,
+            &fs::read(&candidate).unwrap(),
+            &version,
+        );
+        journal.witnesses = peers;
+        journal.record(&state_dir, Phase::Armed).unwrap();
+        let prior_endpoint = prior.endpoint;
+        let applying = host.clone();
+        let dir = state_dir.clone();
+        let outcome = blocking(move || {
+            recovery::arm_from(applying.as_ref(), &dir, &journal, prior.pid, &candidate)
+                .expect("arm independent recovery");
+            let result = transact(
+                applying.as_ref(),
+                &dir,
+                staging,
+                journal,
+                Timing::default(),
+                &Patient,
+            );
+            if matches!(result, Outcome::Updated) {
+                applying.service().disarm_recovery().unwrap();
+            }
+            result
+        })
+        .await
+        .unwrap();
+        assert_eq!(outcome, Outcome::Updated);
+        let current = identify(&profile).await.unwrap();
+        assert_ne!(current.pid, prior.pid);
+        assert_eq!(current.endpoint, prior_endpoint);
+        assert_eq!(current.executable.as_deref(), program.to_str());
+        assert_eq!(current.version, version);
+        assert!(Journal::load(&state_dir).unwrap().is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     #[ignore = "run by tests/update-systemd.sh against a disposable systemd user service"]
     async fn a_disposable_systemd_service_is_updated_and_reverted() {
         let (Some(state_dir), Some(program)) = (
@@ -2230,8 +2264,7 @@ mod systemd {
                 Some(&from),
                 &to,
                 timing,
-                &Patient,
-                "the test service",
+                Some(&Patient),
                 &mut |pid| {
                     journal.retired_pid = Some(pid);
                     journal

@@ -74,6 +74,12 @@ pub(crate) fn lease(state_dir: &Path) -> Result<Option<Lease>> {
     }
 }
 
+/// Read the witness list for a service starting during an install.
+pub(crate) fn startup_access(state_dir: &Path) -> Option<crate::update::Access> {
+    let intent: Intent = crate::storage::load(state_dir, INTENT).ok()?;
+    (intent.format == FORMAT).then_some(intent.peers)
+}
+
 /// Whether an install's record is waiting to be finished or undone.
 pub(crate) fn pending(state_dir: &Path) -> Result<bool> {
     Ok(state_dir.join(INTENT).try_exists()?)

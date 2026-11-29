@@ -380,7 +380,12 @@ async fn confirmed(dir: &Path, mut plan: Plan, confirmation: Confirmation) -> Re
         "finish pending maintenance recovery before installing"
     );
     if !separate {
-        let installed = plan.daemon.apply()?;
+        let check = Checks {
+            dir,
+            peers: &update::Access::default(),
+        };
+        let installed =
+            tokio::task::block_in_place(|| plan.daemon.apply(&|program| check.answers(program)))?;
         return connect(dir, &installed, plan.host);
     }
     let active = if carrier.is_some() {

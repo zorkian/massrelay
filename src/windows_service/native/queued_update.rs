@@ -172,18 +172,10 @@ fn queue(
 impl Managed {
     /// Start `program update` for this profile, detached from this session, and return the
     /// path of the log it writes: `update.log`, or the new file itself if that could not be
-    /// replaced. `program` must be the one the service runs. Refused while an earlier queued
-    /// update, or its helper, is still running.
+    /// replaced. Refused while an earlier queued update or its helper is still running.
     pub(crate) fn queue_update(&self, program: &Path, active: &str) -> Result<String> {
         self.controllable().context(START_REQUIRED)?;
         self.trusts(program)?;
-        ensure!(
-            self.launches(program)?,
-            "the service {} is not set up to start {} for this profile; run the installed \
-             program's 'massrelay update'",
-            self.name,
-            program.display()
-        );
         let account = Account::current()?;
         ensure_trusted(&self.dir, Role::Holder, &account)?;
         let program = super::super::plain(

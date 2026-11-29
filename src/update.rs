@@ -1,19 +1,14 @@
 //! `massrelay update`: replace the installed program of this device's background service with
-//! the latest public release, without ending anyone's session.
+//! the latest public release. The operation is independent of the requesting session.
 //!
-//! # The rule everything follows
+//! # The switch
 //!
-//! The updater never asks a service manager to stop anything. A process is only ever named to
-//! a service manager by its service, and whatever runs under that name when the request
-//! lands is what stops. So the one runtime that may end is asked to end itself, on the
-//! authenticated connection on which it proved, in one step under its session lock, that it
-//! was idle and had closed admission (`exchange`). That connection also says which process it
-//! is. Nothing that takes its place can be hit by mistake, because nothing is aimed at a name.
-//!
-//! The independent worker may also stop a failed provisional replacement after verifying
-//! that the registered service is still running the candidate for this transaction. The
-//! idle handoff is required to retire the original service. The saved image and journal
-//! remain available if restoration cannot be verified.
+//! The worker verifies and saves both programs and arms independent recovery before it
+//! disrupts access. A current runtime then retires through an authenticated control
+//! connection. For a legacy runtime that lacks the live handoff, the worker verifies
+//! the registered process's OS identity and retires that process. Failed candidates
+//! can be retired using the same process identity check. No stop is aimed at a service
+//! name, so a different generation cannot be stopped by a late request.
 //!
 //! # Order of work
 //!
@@ -26,9 +21,9 @@
 //!    every directory above it is checked before anything is written or run there.
 //! 4. **Preflight.** The staged bytes, re-read against the published checksum, run
 //!    `update-self-check`, bounded in time including their output.
-//! 5. **Hold.** The running service keeps serving until its runtime grants a hold: nothing is
-//!    live and admission is closed. Under the staging lock everything is checked again
-//!    (`revalidate`) against the identity that came with the hold.
+//! 5. **Hold.** The runtime closes admission and keeps existing sessions live. Under the
+//!    staging lock everything is checked again (`revalidate`) against the identity that came
+//!    with the hold. For legacy services it verifies the registered process instead.
 //! 6. **Exchange.** Where a program can be replaced while it runs (Linux, macOS), the
 //!    candidate is renamed over the installed program first, and then the held runtime is told
 //!    to retire. It ends itself, and whatever the service manager or the updater starts next
@@ -38,9 +33,9 @@
 //!    and the candidate is renamed into place once nothing runs.
 //! 7. **Verify** (`settle`). The service manager's process must answer local control for the
 //!    same endpoint with the new version, from the installed bytes. A stopped service is
-//!    started; a running one is never restarted.
-//! 8. **Revert** on any failure after the exchange began: the previous bytes go back, and if
-//!    the new program serves, it leaves the same way, by itself, once idle.
+//!    started. The worker then checks that required peers can reach the new process.
+//! 8. **Revert** if any check fails after the exchange began: retire the provisional process,
+//!    restore the previous executable and verify that it serves.
 //!
 //! A commit whose answer is lost proves nothing either way. The updater then watches what
 //! serves, for longer than the hold could have lasted, and acts on what it sees.
@@ -58,7 +53,7 @@
 //! and decides from the installed bytes, the service's definition and the runtime's
 //! authenticated identity: a healthy new version is kept, a previous version that still
 //! serves is left serving with its own bytes, a stopped service is started on the previous
-//! bytes, and anything else that serves leaves by itself once idle.
+//! bytes, and a failed provisional candidate is retired so the saved program can start.
 //!
 //! On Windows the exchange and any recovery run in a copy of this program started from the
 //! staging directory after the invoking process has exited, so the installed file is mapped
@@ -221,7 +216,7 @@ pub trait Host: Send + Sync {
     fn service(&self) -> &dyn Service;
     /// What answers the profile's authenticated local control channel now.
     fn identify(&self) -> Result<Identity>;
-    /// Ask that runtime to close admission if nothing is live.
+    /// Ask the runtime to close admission without interrupting existing sessions.
     fn hold(&self) -> Result<Held>;
     /// Whether no runtime owns the profile.
     fn released(&self) -> bool;
@@ -231,7 +226,7 @@ pub trait Host: Send + Sync {
     }
 }
 
-/// A request to give up, honoured only while the update is waiting.
+/// A request to give up before committing a switch.
 pub(crate) trait Interrupt: Send + Sync {
     fn interrupted(&self) -> bool;
 }
@@ -340,10 +335,12 @@ impl Hold for LiveHold {
     }
 }
 
-/// Ask the runtime of `profile` to close admission if nothing is live.
+/// Ask the runtime of `profile` to reserve the switch while sessions stay live.
 pub(crate) fn live_hold(handle: &tokio::runtime::Handle, profile: &Path) -> Result<Held> {
-    let request = ControlRequest::Update(UpdateRequest::Hold);
-    let (socket, reply) = handle.block_on(runtime::request(profile, request))?;
+    let request = ControlRequest::Update(UpdateRequest::HoldForce);
+    let (socket, reply) = handle
+        .block_on(runtime::request(profile, request))
+        .context("request the update handoff from the installed service")?;
     match reply {
         ControlReply::Update(UpdateReply::Held {
             lease_secs,
@@ -717,7 +714,7 @@ impl Staging {
 
     /// Remove what earlier runs left. A Windows helper still exiting keeps its own file.
     fn sweep(&self) {
-        for name in ["candidate", "previous", "placing", "helper"] {
+        for name in ["checking", "candidate", "previous", "placing", "helper"] {
             let _ = fs::remove_file(self.file(name));
         }
     }
@@ -762,7 +759,7 @@ async fn stage(
 ) -> Result<String> {
     let asset = release::asset()?;
     let expected = client.checksum(release, asset).await?;
-    let candidate = staging.candidate();
+    let candidate = staging.file("checking");
     let _ = fs::remove_file(&candidate);
     let mut options = fs::OpenOptions::new();
     options.write(true).create_new(true);
@@ -1269,6 +1266,12 @@ pub(crate) fn await_service(host: &dyn Host, timing: Timing) -> Result<Identity>
     }
 }
 
+/// Peers whose early arrivals can qualify this process during a switch.
+pub(crate) fn startup_access(state_dir: &Path) -> Option<Access> {
+    let journal = Journal::load(state_dir).ok()??;
+    (journal.phase == Phase::Switching).then_some(journal.witnesses)
+}
+
 /// Older updaters expect the replacement to report health on the local channel.
 pub(crate) fn legacy_upgrade_peers(profile: &Path, endpoint: &str) -> Option<Access> {
     recovery::legacy_peers(profile, endpoint)
@@ -1391,8 +1394,8 @@ fn settle(host: &dyn Host, journal: &Journal, image: &Image, timing: Timing) -> 
 
 // ---------------------------------------------------------------- exchange
 
-/// Everything an exchange relies on, checked under the staging lock while the runtime is
-/// idle and held, against the identity that came with the hold:
+/// Everything an exchange relies on, checked under the staging lock while admission is
+/// held, against the identity that came with the hold:
 ///
 /// - the service manager's process is that runtime, started from the installed program, for
 ///   this device, and (with `from`) of the expected version;
@@ -1439,7 +1442,14 @@ fn revalidate(
     };
     trusted().map_err(|error| format!("{error:#}"))?;
     launches(host, journal)?;
-    if from.is_some_and(|from| !has_digest(installed, &from.sha256)) {
+    let expected_bytes = from.map_or_else(
+        || {
+            has_digest(installed, &journal.candidate_sha256)
+                || has_digest(installed, &journal.previous_sha256)
+        },
+        |from| has_digest(installed, &from.sha256),
+    );
+    if !expected_bytes {
         return Err(format!(
             "{} was replaced while the update was waiting",
             installed.display()
@@ -1454,7 +1464,7 @@ fn revalidate(
 }
 
 enum Exchange {
-    /// Interrupted while waiting for the device to be idle. Nothing was changed.
+    /// Interrupted before committing the switch. Nothing was changed.
     Cancelled,
     /// Nothing was changed, and the runtime serves on. Says why.
     Refused(String),
@@ -1464,11 +1474,10 @@ enum Exchange {
     Begun(Option<String>),
 }
 
-/// Have the idle runtime that serves now leave, with `to` installed in its place.
+/// Have the runtime that serves now leave, with `to` installed in its place.
 ///
-/// The runtime is asked to close admission if idle, as often as needed. Once it has,
-/// everything is checked against the identity it gave on that connection (`revalidate`),
-/// `ready` runs, and then:
+/// Acquire the runtime's identity and hold or pin its legacy process. Revalidate the
+/// installed and staged files, record the switch with `ready`, and then:
 ///
 /// - where a running program can be replaced, `to` is renamed over the installed program
 ///   and then that connection is told to commit. Whenever that runtime ends, whatever is
@@ -1476,8 +1485,8 @@ enum Exchange {
 /// - elsewhere, the connection is told to commit, the runtime ends cleanly and is not
 ///   started again by its service manager, and `to` is renamed into place once nothing runs.
 ///
-/// Nothing is ever stopped from outside. If the runtime does not confirm, what it did is
-/// read from what serves afterwards, once that has settled.
+/// Current runtimes retire through their authenticated control connection. Older
+/// runtimes lack that request, so the worker retires a checked OS process incarnation.
 #[allow(clippy::too_many_arguments)]
 fn exchange(
     host: &dyn Host,
@@ -1486,47 +1495,59 @@ fn exchange(
     from: Option<&Image>,
     to: &Image,
     timing: Timing,
-    interrupt: &dyn Interrupt,
-    what: &str,
+    interrupt: Option<&dyn Interrupt>,
     ready: &mut dyn FnMut(u32) -> Result<(), String>,
 ) -> Exchange {
     let service = host.service();
-    let mut reported = None;
-    let mut hold = loop {
+    enum Retire {
+        Held(Box<dyn Hold>),
+        Legacy(String),
+    }
+    let expected = from.map_or(journal.candidate_version.as_str(), |image| &image.version);
+    let (identity, mut retire) = if !supports_live_handoff(expected) {
+        let identity = match host.identify() {
+            Ok(identity) if identity.version == expected && !identity.held => identity,
+            Ok(_) => {
+                return Exchange::Refused("the legacy runtime changed or is already held".into());
+            }
+            Err(error) => {
+                return Exchange::Refused(format!("identify the legacy runtime: {error:#}"));
+            }
+        };
+        let stamp = match service.failed_candidate_identity(identity.pid) {
+            Ok(stamp) => stamp,
+            Err(error) => {
+                return Exchange::Refused(format!("pin the legacy service process: {error:#}"));
+            }
+        };
+        (identity, Retire::Legacy(stamp))
+    } else {
         match host.hold() {
-            Ok(Held::Yes(hold)) => break hold,
+            Ok(Held::Yes(hold)) => (hold.identity().clone(), Retire::Held(hold)),
             Ok(Held::Busy { held: true, .. }) => {
-                return Exchange::Refused(
-                    "another update is already waiting on this device".into(),
-                );
+                return Exchange::Refused("another update already holds this device".into());
             }
             Ok(Held::Busy {
                 connections,
                 exposures,
                 ..
             }) => {
-                if reported != Some((connections, exposures)) {
-                    reported = Some((connections, exposures));
-                    say(format!(
-                        "Waiting for {} on {what} to end. The service keeps running.",
-                        describe(connections, exposures)
-                    ));
-                }
-                if interrupt.interrupted() {
-                    return Exchange::Cancelled;
-                }
-                std::thread::sleep(timing.poll);
+                return Exchange::Refused(format!(
+                    "the runtime could not grant an update handoff ({connections} connections, {exposures} temporary exposures)"
+                ));
             }
             Err(error) => {
-                return Exchange::Refused(format!("the runtime does not answer: {error:#}"));
+                return Exchange::Refused(format!(
+                    "could not establish the update handoff: {error:#}"
+                ));
             }
         }
     };
-    if interrupt.interrupted() {
+    if interrupt.is_some_and(Interrupt::interrupted) {
         return Exchange::Cancelled;
     }
-    let (pid, lease) = (hold.identity().pid, hold.lease());
-    if let Err(cause) = revalidate(host, staging, journal, hold.identity(), from, to) {
+    let pid = identity.pid;
+    if let Err(cause) = revalidate(host, staging, journal, &identity, from, to) {
         return Exchange::Refused(cause);
     }
     if let Err(cause) = ready(pid) {
@@ -1534,23 +1555,25 @@ fn exchange(
     }
     let installed = &journal.installed;
     let in_place = service.replaces_running();
-    if in_place {
-        if let Err(cause) = staging.place(&to.file, &to.sha256, installed) {
-            // The hold is released by dropping it; the runtime serves on.
-            return match from {
-                Some(from) if has_digest(installed, &from.sha256) => Exchange::Refused(cause),
-                _ => Exchange::Begun(Some(cause)),
-            };
-        }
-        say(format!(
-            "{} is idle and ends itself; version {} takes over.",
-            service.label(),
-            to.version
-        ));
-    } else {
-        say(format!("{} is idle and ends itself.", service.label()));
+    if in_place && let Err(cause) = staging.place(&to.file, &to.sha256, installed) {
+        // The runtime serves on, and dropping any hold reopens admission.
+        return match from {
+            Some(from) if has_digest(installed, &from.sha256) => Exchange::Refused(cause),
+            _ => Exchange::Begun(Some(cause)),
+        };
     }
-    let confirmed = hold.commit();
+    say("The update is ready. Disconnecting active sessions and ending temporary exposures.");
+    let (confirmed, lease) = match &mut retire {
+        Retire::Held(hold) => (hold.commit(), hold.lease()),
+        Retire::Legacy(stamp) => {
+            if let Err(error) = service.stop_failed_candidate_stamped(installed, stamp) {
+                return Exchange::Begun(Some(format!(
+                    "retire the legacy service process: {error:#}"
+                )));
+            }
+            (true, Duration::ZERO)
+        }
+    };
     if in_place && confirmed {
         return Exchange::Begun(None);
     }
@@ -1618,7 +1641,6 @@ fn revert(
     staging: &Staging,
     journal: &mut Journal,
     timing: Timing,
-    interrupt: &dyn Interrupt,
     observed: Option<Serving>,
 ) -> Result<Reverted, String> {
     let previous = journal.previous(staging);
@@ -1669,7 +1691,6 @@ fn revert(
             Ok(Reverted::Restored)
         }
         Serving::Managed(_) => {
-            let what = format!("the new version ({})", journal.candidate_version);
             let exchanged = exchange(
                 host,
                 staging,
@@ -1677,15 +1698,12 @@ fn revert(
                 None,
                 &previous,
                 timing,
-                interrupt,
-                &what,
+                None,
                 &mut |_| Ok(()),
             );
             match exchanged {
                 Exchange::Begun(None) => started(journal).map(|()| Reverted::Restored),
-                Exchange::Cancelled => Err(format!(
-                    "The new version still has live sessions and was left running. {kept}"
-                )),
+                Exchange::Cancelled => unreachable!("rollback cannot be cancelled"),
                 Exchange::Refused(cause) | Exchange::Begun(Some(cause)) => {
                     Err(format!("{cause}. {kept}"))
                 }
@@ -1761,7 +1779,7 @@ fn revert(
     }
 }
 
-/// Exchange the idle service's program for the candidate and verify it, and bring the
+/// Exchange the service's program for the candidate and verify it, and bring the
 /// previous one back on failure. The journal and both programs outlive every failure that
 /// leaves the intended program unverified.
 pub(crate) fn transact(
@@ -1781,7 +1799,6 @@ pub(crate) fn transact(
                 .record(state_dir, Phase::Switching)
                 .map_err(|error| format!("{error:#}"))
         };
-        let what = format!("this device (version {})", previous.version);
         exchange(
             host,
             &staging,
@@ -1789,8 +1806,7 @@ pub(crate) fn transact(
             Some(&previous),
             &candidate,
             timing,
-            interrupt,
-            &what,
+            Some(interrupt),
             &mut ready,
         )
     };
@@ -1833,15 +1849,7 @@ pub(crate) fn transact(
         "{cause}. Bringing back version {}.",
         previous.version
     ));
-    let reverted = match revert(
-        host,
-        state_dir,
-        &staging,
-        &mut journal,
-        timing,
-        interrupt,
-        None,
-    ) {
+    let reverted = match revert(host, state_dir, &staging, &mut journal, timing, None) {
         Ok(reverted) => reverted,
         Err(stranded) => return Outcome::Stranded(format!("{cause}. {stranded}")),
     };
@@ -1870,16 +1878,11 @@ pub(crate) fn transact(
 /// - other bytes are installed: someone replaced the program since. Touch nothing.
 ///
 /// `None` if there is nothing to recover. On error the journal and the staged files are kept.
-fn recover(
-    host: &dyn Host,
-    state_dir: &Path,
-    timing: Timing,
-    interrupt: &dyn Interrupt,
-) -> Result<Option<String>> {
+fn recover(host: &dyn Host, state_dir: &Path, timing: Timing) -> Result<Option<String>> {
     let Some((staging, journal)) = Journal::locked(state_dir, host.service())? else {
         return Ok(None);
     };
-    recover_locked(host, state_dir, staging, journal, timing, interrupt).map(Some)
+    recover_locked(host, state_dir, staging, journal, timing).map(Some)
 }
 
 fn recover_locked(
@@ -1888,7 +1891,6 @@ fn recover_locked(
     staging: Staging,
     mut journal: Journal,
     timing: Timing,
-    interrupt: &dyn Interrupt,
 ) -> Result<String> {
     let (previous, candidate) = (journal.previous(&staging), journal.candidate(&staging));
     let unfinished = "an earlier update was interrupted and is still unfinished";
@@ -1920,7 +1922,6 @@ fn recover_locked(
             &staging,
             &mut journal,
             timing,
-            interrupt,
             Some(observed),
         )
         .map_err(|error| anyhow!("{unfinished}. {error}"))?;
@@ -2022,23 +2023,6 @@ fn record(service: &dyn Service, outcome: &'static str, reason: Option<&'static 
     }
 }
 
-fn describe(connections: usize, exposures: usize) -> String {
-    let count =
-        |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
-    let mut parts = vec![];
-    if connections > 0 {
-        parts.push(count(connections, "connection", "connections"));
-    }
-    if exposures > 0 {
-        parts.push(count(
-            exposures,
-            "temporary exposure",
-            "temporary exposures",
-        ));
-    }
-    parts.join(" and ")
-}
-
 /// Print how the update ended, record it, and choose the exit code.
 fn conclude(service: &dyn Service, journal: &Journal, outcome: Outcome) -> i32 {
     let (previous, candidate) = (&journal.previous_version, &journal.candidate_version);
@@ -2127,15 +2111,30 @@ fn in_worker(state_dir: &Path) -> Result<bool> {
     }
 }
 
+fn supports_live_handoff(version: &str) -> bool {
+    Version::parse(version).is_none_or(|version| {
+        version >= Version::parse("0.7.0").expect("valid first live-handoff release")
+    })
+}
+
 async fn queue_update(state_dir: &Path) -> Result<()> {
     let host = live(state_dir)?;
     let program = std::env::current_exe().context("find the running MassRelay executable")?;
     // The requesting session may close the moment queueing succeeds. Capture
     // it here, before the worker downloads anything or waits for the hold.
-    let access = if state_dir.join(JOURNAL).try_exists()? {
-        Access::default()
+    let (registered, access) = if let Some(journal) = Journal::load(state_dir)? {
+        (journal.installed, Access::default())
     } else {
-        access_peers(state_dir).await?
+        let identity = identify(&state_dir.join(cli::DIR_NAME)).await
+            .context("identify the installed service; run 'massrelay install' to register it or 'massrelay start' if it is stopped")?;
+        ensure!(
+            host.service().state()? == Manager::Running(identity.pid),
+            "the runtime is not this profile's installed background service"
+        );
+        let program = identity
+            .executable
+            .context("the service did not name its executable")?;
+        (PathBuf::from(program), access_peers(state_dir).await?)
     };
     let active = serde_json::to_string(&access.active)?;
     let queued = blocking(move || {
@@ -2146,22 +2145,22 @@ async fn queue_update(state_dir: &Path) -> Result<()> {
                 .context("the MassRelay executable has no parent directory")?;
             check_ancestry(parent)?;
             check_program(&program)?;
-            ensure!(
-                host.service.launches(&program)?,
-                "run the copy of MassRelay configured for this device's background service"
-            );
         }
+        ensure!(
+            host.service.launches(&registered)?,
+            "the service registration changed while preparing to queue the update"
+        );
         host.service.queue_update(&program, &active)
     })
     .await??;
     #[cfg(windows)]
     let queued = format!("Update queued. Update log     {queued}");
     say(queued);
-    say("Close any sessions carried by this device so the update can proceed.");
+    say("Active sessions and temporary exposures will end when the verified update switches.");
     Ok(())
 }
 
-/// Queue an update before staging anything. The worker waits for sessions to drain.
+/// Queue an independent update worker before staging anything.
 pub async fn run(state_dir: &Path) -> Result<i32> {
     ensure!(
         cli::profile_exists(state_dir),
@@ -2196,10 +2195,8 @@ pub async fn run(state_dir: &Path) -> Result<i32> {
     }
     #[cfg(not(windows))]
     {
-        let interrupts = Interrupts::listen().context("listen for interruption")?;
         let (host, dir) = (host.clone(), state_dir.clone());
-        let recovered =
-            blocking(move || recover(host.as_ref(), &dir, timing, interrupts.as_ref())).await??;
+        let recovered = blocking(move || recover(host.as_ref(), &dir, timing)).await??;
         if let Some(recovered) = recovered {
             say(recovered);
         }
@@ -2221,7 +2218,7 @@ pub async fn run(state_dir: &Path) -> Result<i32> {
     }
     let identity = identify(&profile).await.map_err(|_| {
         anyhow!(
-            "the running service predates 'massrelay update' and cannot hand over while idle. \
+            "the running service does not answer the authenticated update check. \
              From a console or access route independent of MassRelay, stop and start it with the service manager, then run \
              'massrelay update'"
         )
@@ -2305,8 +2302,10 @@ pub async fn run(state_dir: &Path) -> Result<i32> {
         // 3 and 4. Stage and check, with the service untouched.
         staging.sweep();
         let candidate_sha256 = stage(&client, &release, &staging, &installed).await?;
-        let candidate = staging.candidate();
-        service.trusts(&candidate)?;
+        // Legacy drivers call self-check from the final staging name. Use a separate
+        // name here so the candidate does not also arm recovery on their behalf.
+        let checking = staging.file("checking");
+        service.trusts(&checking)?;
         say("Checking the downloaded program.");
         let (dir, checked, endpoint, digest) = (
             state_dir.clone(),
@@ -2314,11 +2313,20 @@ pub async fn run(state_dir: &Path) -> Result<i32> {
             identity.endpoint.clone(),
             candidate_sha256.clone(),
         );
-        blocking(move || {
-            let limit = SELF_CHECK_TIMEOUT;
-            preflight(&candidate, &digest, &dir, &checked, &endpoint, limit)
+        let checking = blocking(move || {
+            preflight(
+                &checking,
+                &digest,
+                &dir,
+                &checked,
+                &endpoint,
+                SELF_CHECK_TIMEOUT,
+            )?;
+            Ok::<_, anyhow::Error>(checking)
         })
         .await??;
+        replace_file(&checking, &staging.candidate())?;
+        sync_dir(&staging.dir).context("make the verified candidate durable")?;
         let mut journal = Journal {
             format: JOURNAL_FORMAT.into(),
             phase: Phase::Armed,
@@ -2363,7 +2371,7 @@ pub async fn run(state_dir: &Path) -> Result<i32> {
     #[cfg(not(windows))]
     {
         // Until here an interrupt simply ends the command; what it leaves staged is swept by
-        // the next run. From here on it is honoured only while waiting.
+        // the next run. From here on it is honoured until the switch is recorded.
         let interrupts = Interrupts::listen().context("listen for interruption")?;
         let (applying, dir, record) = (host.clone(), state_dir.clone(), journal.clone());
         let outcome = blocking(move || {
@@ -2419,7 +2427,7 @@ fn hand_over(
         Ok(pid) => {
             say(format!(
                 "The update continues in a helper (process {pid}) that reports here when it is \
-                 done. It waits until this device is idle. Check the result with 'massrelay status'."
+                 done. Active sessions end when it switches. Check the result with 'massrelay status'."
             ));
             // Dropping the staging lock lets the helper take it.
             drop(staging);
@@ -2464,8 +2472,7 @@ pub async fn apply_prepared(state_dir: &Path, recovering: bool) -> Result<i32> {
     let interrupts = Interrupts::listen().context("listen for interruption")?;
     if recovering {
         let (host, dir) = (host.clone(), state_dir.clone());
-        let recovered =
-            blocking(move || recover(host.as_ref(), &dir, timing, interrupts.as_ref())).await??;
+        let recovered = blocking(move || recover(host.as_ref(), &dir, timing)).await??;
         say(recovered.unwrap_or_else(|| "There was no interrupted update to finish.".into()));
         return Ok(0);
     }

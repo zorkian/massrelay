@@ -786,6 +786,7 @@ pub fn operation(r: &ControlRequest) -> (&'static str, Option<&str>, Option<Serv
         ControlRequest::Expose { peer, service, .. } => ("expose", Some(peer), Some(*service)),
         ControlRequest::Update(UpdateRequest::Identify) => ("update_identify", None, None),
         ControlRequest::Update(UpdateRequest::Hold) => ("update_hold", None, None),
+        ControlRequest::Update(UpdateRequest::HoldForce) => ("update_hold_force", None, None),
         ControlRequest::Update(UpdateRequest::Commit) => ("update_retire", None, None),
         ControlRequest::SshTunnel { .. } => ("ssh_tunnel_query", None, None),
         ControlRequest::Witness { .. } => ("update_witness", None, None),

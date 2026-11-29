@@ -240,8 +240,8 @@ impl InstallPlan {
 
     /// Install and load the service, if what it would replace and write is still as it was
     /// shown. Returns the canonical state directory the service was installed for.
-    pub fn apply(self) -> Result<PathBuf> {
-        self.perform(None)
+    pub fn apply(self, serves: &dyn Fn(Option<&Path>) -> Result<()>) -> Result<PathBuf> {
+        self.perform(Some(serves))
     }
 
     fn perform(self, serves: Verify) -> Result<PathBuf> {
@@ -1058,18 +1058,10 @@ impl Managed {
         Ok(())
     }
 
-    /// Run `massrelay update` for this profile with `program`, the installed program the
-    /// service starts, as a launchd job of its own, which outlives the calling command and
-    /// its shell. At most one such job runs at a time. Returns what to tell the person who
-    /// asked: whether it was started or was already under way, and how to follow it.
+    /// Run `massrelay update` for this profile with `program` as a launchd job of its
+    /// own, which outlives the command and its shell. Returns the outcome of queuing
+    /// the worker and where to follow it.
     pub fn queue_update(&self, program: &Path, active: &str) -> Result<String> {
-        ensure!(
-            crate::update::Service::launches(self, program)?,
-            "the service {} is not set up to start {} for this profile. Run 'massrelay \
-             install' again, then 'massrelay update'",
-            self.job.label,
-            program.display()
-        );
         // A job inherits the login domain's environment. Check explicit download
         // overrides instead of saving potentially secret proxy URLs in a plist.
         for &name in crate::update::DOWNLOAD_ENV {

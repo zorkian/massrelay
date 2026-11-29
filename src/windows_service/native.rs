@@ -273,12 +273,12 @@ impl super::InstallPlan {
 
     /// Register and start the service, if what an install would replace and do is still as it
     /// was shown. Returns the canonical state directory the service was installed for.
-    pub fn apply(self) -> Result<PathBuf> {
+    pub fn apply(self, serves: &dyn Fn(Option<&Path>) -> Result<()>) -> Result<PathBuf> {
         if self.keeps() {
             return self.keep();
         }
         let from_stdin = self.options.password_stdin;
-        self.register_with(|account| password(account, from_stdin), None)
+        self.register_with(|account| password(account, from_stdin), Some(serves))
     }
 
     /// `apply` in the process a `queue` started, with what that handed over. It counts a

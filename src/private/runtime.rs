@@ -316,6 +316,8 @@ pub enum UpdateRequest {
     Identify,
     /// Close admission if nothing is live, until this connection ends.
     Hold,
+    /// Close admission now, ending live sessions only if the updater commits.
+    HoldForce,
     /// The second step on a `Hold` connection: retire the runtime that granted the hold.
     Commit,
 }
@@ -696,6 +698,19 @@ impl<M: Mailbox + Send + Sync + 'static> Runtime<M> {
         let (stop, stopping) = watch::channel(false);
         let retired = Arc::new(tokio::sync::Notify::new());
         let peers = crate::update::legacy_upgrade_peers(&config.dir, &hex(&node.endpoint_key()));
+        let startup = peers.clone().or_else(|| {
+            let dir = config.dir.parent()?;
+            crate::update::startup_access(dir)
+                .or_else(|| crate::installer::intent::startup_access(dir))
+        });
+        if let Some(access) = startup {
+            let peers = if access.active.is_empty() {
+                access.eligible
+            } else {
+                access.active
+            };
+            node.watch_startup_arrivals(peers.iter().filter_map(|key| parse_key(key)));
+        }
         let (trial, legacy_upgrade) = match peers {
             Some(peers) => {
                 let (send, receive) = watch::channel(None);
@@ -1143,7 +1158,9 @@ async fn serve_control<M: Mailbox + Send + Sync + 'static>(
             let host = host.then(|| identity(&shared)).flatten();
             wire::send(&mut socket, ControlReply::SshTunnel(host)).await
         }
-        ControlRequest::Update(UpdateRequest::Hold) => hold_admission(&shared, socket).await,
+        ControlRequest::Update(request @ (UpdateRequest::Hold | UpdateRequest::HoldForce)) => {
+            hold_admission(&shared, socket, matches!(request, UpdateRequest::HoldForce)).await
+        }
         ControlRequest::Witness { peers } => {
             let outcome = witness_peers(&shared, socket, &peers).await;
             match &outcome {
@@ -1289,20 +1306,26 @@ fn manage<M: Mailbox + Send + Sync + 'static>(
 }
 
 /// The two steps of an update on one connection (see the module docs). Close admission if
-/// nothing is live and keep it closed while the connection stays open, within the lease.
+/// nothing is live or force was requested. Keep it closed for this connection and lease.
 /// Then, only if the updater commits while that hold is in force, retire this runtime under
 /// the registry lock and have it end itself. A hold that lapses, is released or is never
 /// committed reopens admission and stops nothing.
 async fn hold_admission<M: Mailbox + Send + Sync + 'static>(
     shared: &Shared<M>,
     mut socket: TcpStream,
+    force: bool,
 ) -> Result<()> {
     let log = shared.node.log();
     let record = |operation, outcome, reason| log.control(operation, outcome, None, None, reason);
-    let hold = match shared.node.hold_if_idle() {
+    let operation = if force {
+        "update_hold_force"
+    } else {
+        "update_hold"
+    };
+    let hold = match shared.node.hold_admission(force) {
         Ok(hold) => hold,
         Err(activity) => {
-            record("update_hold", "denied", Some("device_busy"));
+            record(operation, "denied", Some("device_busy"));
             let reply = UpdateReply::Busy {
                 connections: activity.connections,
                 exposures: activity.exposures,
@@ -1314,7 +1337,7 @@ async fn hold_admission<M: Mailbox + Send + Sync + 'static>(
     let Some(identity) = identity(shared) else {
         return wire::send(&mut socket, ControlReply::Update(UpdateReply::Retired)).await;
     };
-    record("update_hold", "allowed", None);
+    record(operation, "allowed", None);
     let held = UpdateReply::Held {
         lease_secs: shared.hold_lease.as_secs(),
         identity,
@@ -1340,10 +1363,10 @@ async fn hold_admission<M: Mailbox + Send + Sync + 'static>(
     };
     if let Some(reason) = lapsed {
         drop(hold);
-        record("update_hold", "failed", Some(reason));
+        record(operation, "failed", Some(reason));
         return Ok(());
     }
-    // The linearization point: stopping only if this hold still stands on an empty registry.
+    // Retirement and cancellation of any authorized live traffic are atomic at commit.
     if !shared.node.retire_held(&hold, "retired for an update") {
         drop(hold);
         record("update_retire", "denied", Some("hold_lost"));
@@ -1470,7 +1493,26 @@ async fn witness_peers<M: Mailbox + Send + Sync + 'static>(
         bail!("no peer to witness");
     }
     // Watch before asking, so that no callback's shell can arrive unseen.
-    let mut watch = shared.node.watch_arrivals(keys.clone());
+    let roster = shared.node.member_view().ok();
+    let mut watch = shared
+        .node
+        .watch_arrivals(keys.clone(), |peer, generation| {
+            roster
+                .as_ref()
+                .is_some_and(|view| view.ineligible(peer).is_none())
+                && state
+                    .peer(peer)
+                    .and_then(|peer| peer.pairing)
+                    .is_some_and(|pairing| pairing.generation == generation)
+                && EndpointId::from_bytes(peer).is_ok_and(|id| {
+                    state
+                        .grants
+                        .access(id, Service::Shell, generation)
+                        .is_some()
+                        || (!state.exclusions.contains(&(*peer, Service::Shell))
+                            && state.defaults.access(id, Service::Shell).is_some())
+                })
+        });
     for (peer, error) in unknown {
         wire::send(&mut tx, ControlReply::WitnessProgress { peer, error }).await?;
     }

@@ -185,6 +185,7 @@ type Waiter = (
 struct Arrivals {
     next: u64,
     waiting: BTreeMap<u64, Waiter>,
+    startup: BTreeMap<EndpointKey, Option<(u64, Arrival)>>,
 }
 
 /// Waits for usable inbound traffic from a session admitted while this watch exists.
@@ -515,13 +516,32 @@ impl<M: Mailbox + Send + Sync + 'static> Node<M> {
         true
     }
 
+    /// Retain one confirmed arrival per peer during a maintenance startup. The
+    /// independent verifier can start watching after a peer has already reconnected.
+    pub fn watch_startup_arrivals(&self, peers: impl IntoIterator<Item = EndpointKey>) {
+        self.arrivals.lock().expect("arrivals").startup =
+            peers.into_iter().map(|peer| (peer, None)).collect();
+    }
+
     /// Watch for usable inbound traffic on a fresh session from one of `peers`.
-    pub fn watch_arrivals(&self, peers: BTreeSet<EndpointKey>) -> ArrivalWatch {
+    pub fn watch_arrivals(
+        &self,
+        peers: BTreeSet<EndpointKey>,
+        startup: impl Fn(&EndpointKey, u64) -> bool,
+    ) -> ArrivalWatch {
         let (tx, rx) = oneshot::channel();
         let mut arrivals = self.arrivals.lock().expect("arrivals");
         arrivals.next += 1;
         let id = arrivals.next;
-        arrivals.waiting.insert(id, (peers, tx));
+        let confirmed = peers.iter().find_map(|peer| {
+            let (generation, arrival) = (*arrivals.startup.get(peer)?)?;
+            startup(peer, generation).then_some((*peer, arrival))
+        });
+        if let Some(confirmed) = confirmed {
+            let _ = tx.send(confirmed);
+        } else {
+            arrivals.waiting.insert(id, (peers, tx));
+        }
         ArrivalWatch {
             arrivals: self.arrivals.clone(),
             id,
@@ -529,8 +549,12 @@ impl<M: Mailbox + Send + Sync + 'static> Node<M> {
         }
     }
 
-    fn arrived(&self, through: u64, peer: EndpointKey, arrival: Arrival) {
+    fn arrived(&self, through: u64, auth: &Authorization, arrival: Arrival) {
         let mut arrivals = self.arrivals.lock().expect("arrivals");
+        let peer = auth.remote();
+        if let Some(seen) = arrivals.startup.get_mut(&peer) {
+            *seen = Some((auth.generation(), arrival));
+        }
         let matched: Vec<u64> = arrivals
             .waiting
             .range(..=through)
@@ -623,9 +647,9 @@ impl<M: Mailbox + Send + Sync + 'static> Node<M> {
         self.owner.stopping()
     }
 
-    /// Close admission if nothing is live (see `Owner::hold_if_idle`).
-    pub fn hold_if_idle(&self) -> Result<AdmissionHold, Activity> {
-        self.owner.hold_if_idle()
+    /// Close admission for an update, allowing live sessions only with explicit consent.
+    pub fn hold_admission(&self, force: bool) -> Result<AdmissionHold, Activity> {
+        self.owner.hold_admission(force)
     }
 
     pub fn update_hold_state(&self) -> Option<bool> {
@@ -1039,7 +1063,7 @@ impl<M: Mailbox + Send + Sync + 'static> Node<M> {
             let connected = || track.connected(Some(conn));
             let confirmed = || {
                 if let Some(arrival) = arrival {
-                    self.arrived(through, auth.remote(), arrival);
+                    self.arrived(through, auth, arrival);
                 }
             };
             match req {
