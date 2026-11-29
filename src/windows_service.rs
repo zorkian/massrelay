@@ -709,6 +709,7 @@ enum AceKind {
     Other,
 }
 
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 struct Ace {
     kind: AceKind,
     /// Applies to objects created below, not to this one.
@@ -718,6 +719,7 @@ struct Ace {
 }
 
 /// A file or directory's owner and access list, with SIDs in string form.
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 struct Security {
     owner: String,
     /// `None` is a missing access list, which grants everyone everything.

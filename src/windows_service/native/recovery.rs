@@ -1177,21 +1177,18 @@ mod tests {
         }
         created?;
         // Its own security is right, though the account's profile above it is not.
-        let security = security(&dir)?;
-        assert_eq!(security.owner, super::super::super::ADMINISTRATORS);
-        assert_eq!(task::unelevated_writer(&security, Role::Staging), None);
+        let secured = security(&dir)?;
+        assert_eq!(secured.owner, super::super::super::ADMINISTRATORS);
+        assert_eq!(task::unelevated_writer(&secured, Role::Staging), None);
         assert!(admin_only(&dir, Role::Staging).is_err());
         // What is there already is left as it is.
         create_protected(&dir, &protected)?;
         let plain = temp.path().join("plain");
         fs::create_dir(&plain)?;
+        let before = security(&plain)?;
         create_protected(&plain, &protected)?;
-        assert_ne!(security_of(&plain)?, super::super::super::ADMINISTRATORS);
+        assert_eq!(security(&plain)?, before);
         Ok(())
-    }
-
-    fn security_of(path: &Path) -> Result<String> {
-        Ok(security(path)?.owner)
     }
 
     /// What Windows itself keeps in the system directory is a place only administrators
