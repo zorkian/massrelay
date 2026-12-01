@@ -652,7 +652,7 @@ async fn check_relay(locator: &Locator, bind: SocketAddr) -> Result<()> {
     let endpoint = crate::bind_endpoint(
         SecretKey::from_bytes(&wire::random()?),
         SocketAddr::new(bind.ip(), 0),
-        Some(locator.server.relay.clone()),
+        Some(locator.server.pin()),
         CHECK_ALPN,
         false,
     )
@@ -1159,11 +1159,12 @@ async fn run(
         );
     }
     let relay = profile.locator.server.relay.clone();
+    let pin = profile.locator.server.pin();
     let bind_device = |addr| {
         crate::bind_endpoint(
             profile.secret(),
             addr,
-            Some(relay.clone()),
+            Some(pin.clone()),
             SERVICE_ALPN,
             true,
         )
@@ -1459,6 +1460,9 @@ async fn status(dir: &Path) -> Result<()> {
     for (key, service) in &view.exclusions {
         println!("Excluded from default: {service} for {key}");
     }
+    if let Some(network) = &view.network {
+        print_network(network);
+    }
     if view.running {
         println!("Active connections: {}", view.connections.len());
         if !view.connections.is_empty() {
@@ -1500,6 +1504,63 @@ async fn status(dir: &Path) -> Result<()> {
         println!("Last membership pass: {}", crate::visible(last));
     }
     Ok(())
+}
+
+/// The running endpoint's view of its own paths: what decides whether peers can connect
+/// directly or only through the relay.
+fn print_network(network: &runtime::NetworkView) {
+    for relay in &network.relays {
+        match (&relay.error, relay.connected) {
+            (_, true) => println!(
+                "Relay connection: connected to {}",
+                crate::visible(&relay.url)
+            ),
+            (Some(error), false) => println!(
+                "Relay connection: not connected to {}: {}",
+                crate::visible(&relay.url),
+                crate::visible(error)
+            ),
+            (None, false) => println!(
+                "Relay connection: connecting to {}",
+                crate::visible(&relay.url)
+            ),
+        }
+    }
+    if !network.checked {
+        println!("Network check: not finished yet");
+    } else {
+        let public: Vec<&str> = [&network.public_v4, &network.public_v6]
+            .into_iter()
+            .flatten()
+            .map(String::as_str)
+            .collect();
+        if public.is_empty() {
+            let udp = if network.udp_v4 || network.udp_v6 {
+                "UDP works, but"
+            } else {
+                "no UDP path found, and"
+            };
+            println!(
+                "Public address: unknown ({udp} the relay did not answer address discovery on UDP \
+                 port {})",
+                crate::qad::DEFAULT_PORT
+            );
+        } else {
+            println!("Public address: {} (seen by the relay)", public.join(", "));
+        }
+        // With one relay to ask, a stable answer cannot show that the port stays the same
+        // for other destinations, so only a change is reported.
+        if network.varies_by_destination == Some(true) {
+            println!(
+                "NAT: the public port changed between checks, so direct connections may not form"
+            );
+        }
+    }
+    if network.advertised.is_empty() {
+        println!("Direct addresses: none");
+    } else {
+        println!("Direct addresses: {}", network.advertised.join(", "));
+    }
 }
 
 async fn named_roster(dir: &Path) -> Result<Vec<RosterMember>> {

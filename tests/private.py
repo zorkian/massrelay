@@ -232,8 +232,12 @@ def _exercise(binary, root, processes):
         return "mrprivx1_" + raw
 
     udp, tcp = free_port(socket.SOCK_DGRAM), free_port(socket.SOCK_STREAM)
+    qad = free_port(socket.SOCK_DGRAM)
     advertised = ("--public-udp", f"127.0.0.1:{udp}", "--url", f"http://127.0.0.1:{tcp}")
-    binds = ("--udp-bind", f"127.0.0.1:{udp}", "--relay-bind", f"127.0.0.1:{tcp}")
+    binds = (
+        "--udp-bind", f"127.0.0.1:{udp}", "--relay-bind", f"127.0.0.1:{tcp}",
+        "--qad-bind", f"127.0.0.1:{qad}",
+    )
     relay_locator = cli("relay", "relay-init", *advertised).stdout.strip()
 
     def log_count(state, text):
@@ -256,6 +260,7 @@ def _exercise(binary, root, processes):
             assert probe.connect_ex(("127.0.0.1", tcp)) != 0, "the relay port still accepts"
 
     relay = start_relay()
+    assert log_count("relay", f"127.0.0.1:{qad} UDP (address discovery)") == 1
 
     # The sole command set handles encrypted discovery; v0.4.0 wrappers and
     # the relay-owned creation ticket cannot be invoked.
@@ -507,7 +512,12 @@ def _exercise(binary, root, processes):
     stop_relay(relay)
     assert members("a") == {b}
     assert members("b") == {a}
-    relay = start_relay()
+    # Address discovery is optional. With its port taken, the relay still starts and serves
+    # the mailbox and relay transport that the rest of this test uses.
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as taken:
+        taken.bind(("127.0.0.1", qad))
+        relay = start_relay()
+    assert log_count("relay", "address discovery is unavailable") == 1
 
     # ------------------------------- stop while a relay call stalls and a shell is live
     # The relay process is frozen, so the issuer's next membership call stalls on its open

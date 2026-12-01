@@ -53,7 +53,7 @@ use std::{
 
 use anyhow::{Context, Result, bail, ensure};
 use iroh::{EndpointId, RelayUrl, SecretKey, Signature};
-use iroh_relay::server::{RelayConfig, Server, ServerConfig};
+use iroh_relay::server::{QuicConfig, RelayConfig, Server, ServerConfig};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::task::JoinSet;
@@ -63,6 +63,7 @@ use crate::{
     connection_log::ConnectionLog,
     mailbox::{self, AccessKey, Bytes, Locator, refuse_userinfo},
     mailbox_server::{Mailbox, serve_connection},
+    qad,
     slot_store::{DB_FILE, Incarnation, SlotStore, SlotStoreError, Summary},
     slot_wire::hex,
     storage,
@@ -343,8 +344,29 @@ fn open(dir: &Path, sealed_ok: bool) -> Result<(Profile, SlotStore)> {
     Ok((profile, store))
 }
 
+/// Serve QUIC address discovery on `bind` with the relay's key-signed certificate.
+async fn start_address_discovery(profile: &Profile, bind: SocketAddr) -> Result<Server> {
+    let mut quic = QuicConfig::new(bind);
+    quic.server_config = Some(qad::server_config(&profile.key, &profile.server.relay)?);
+    let mut config = ServerConfig::default();
+    config.quic = Some(quic);
+    Server::spawn(config)
+        .await
+        .with_context(|| format!("listen on {bind} UDP"))
+}
+
 /// Run a private relay in the foreground.
-pub async fn run(dir: PathBuf, udp_bind: SocketAddr, relay_bind: SocketAddr) -> Result<()> {
+///
+/// It serves the mailbox on `udp_bind`, the relay transport on `relay_bind` and QUIC address
+/// discovery on `qad_bind`. Devices send address discovery to the relay URL's host on
+/// [`qad::DEFAULT_PORT`], so `qad_bind` chooses the interface; another port only helps
+/// behind a forward from that one.
+pub async fn run(
+    dir: PathBuf,
+    udp_bind: SocketAddr,
+    relay_bind: SocketAddr,
+    qad_bind: SocketAddr,
+) -> Result<()> {
     let _lock = storage::lock(&dir)?;
     let (profile, store) = open(&dir, false)?;
     let grants = Grants::load(&dir)?.current();
@@ -365,18 +387,39 @@ pub async fn run(dir: PathBuf, udp_bind: SocketAddr, relay_bind: SocketAddr) -> 
     let endpoint = bind_endpoint(
         SecretKey::from_bytes(&profile.key),
         udp_bind,
-        Some(profile.server.relay.clone()),
+        Some(profile.server.pin()),
         mailbox::ALPN,
         false,
     )
     .await?;
+    // Address discovery lets devices learn their public address for direct connections. It
+    // runs as its own server, started after the mailbox has its socket, and is optional:
+    // devices still connect through the relay without it, so a failure here never keeps the
+    // relay transport or the mailbox from serving.
+    let address_discovery = match start_address_discovery(&profile, qad_bind).await {
+        Ok(qad) => Some(qad),
+        Err(error) => {
+            eprintln!(
+                "massrelay: address discovery is unavailable, so devices will stay on the \
+                 relay unless they find each other directly: {error:#}"
+            );
+            log.state("private_relay_address_discovery_failed", None, None);
+            None
+        }
+    };
     // The locator carries an access secret, so it is printed only by the access commands.
     eprintln!(
         "Private relay {} incarnation {}, admitting {admitted} access grant(s)",
         profile.server.id,
         hex(&profile.incarnation.0)
     );
-    eprintln!("MassRelay relay listening on {udp_bind} UDP and {relay_bind} TCP");
+    match address_discovery.as_ref().and_then(Server::quic_addr) {
+        Some(qad) => eprintln!(
+            "MassRelay relay listening on {udp_bind} UDP (mailbox), {qad} UDP (address \
+             discovery) and {relay_bind} TCP"
+        ),
+        None => eprintln!("MassRelay relay listening on {udp_bind} UDP and {relay_bind} TCP"),
+    }
     log.state("private_relay_started", None, None);
 
     let shutdown = crate::shutdown();

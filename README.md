@@ -119,13 +119,17 @@ To remove the service and MassRelay's SSH setup, run `massrelay uninstall`. If t
 
 | Command | What it shows |
 | --- | --- |
-| `massrelay status` | Active shells and forwards in both directions, whether each is direct or relayed, and the last reported peer versions |
+| `massrelay status` | Active shells and forwards in both directions, whether each is direct or relayed, the last reported peer versions, and this device's relay connection, public address and direct addresses |
 | `massrelay peers` | Network members, names, approvals, and pairing state |
 | `massrelay list` | Shell and port grants, defaults, exclusions, and active exposures |
 | `massrelay ping PEER` | Round-trip time and packet loss to a mutually approved peer. Use `-c` to change the probe count. |
 | `massrelay logs` | Recent runtime diagnostics, approvals, grants, and connections. Add `--follow` for live output. |
 
 Each successful `ping` reply shows the path the connection had selected for sending when the reply arrived. It shows `direct` with the remote socket address, `via relay`, or `unknown` if the path is unavailable (including with an older daemon). Individual probe and reply packets may travel over other paths.
+
+Devices connect directly by sharing their addresses through the relay and punching through their NATs. Each device learns its public address by asking the relay over UDP port 7842, and also asks the local router for a port mapping through UPnP, NAT-PMP or PCP where the router offers one. If `status` shows no public address, check that the relay answers on UDP 7842. If it reports that the public port changed between checks, the NAT probably maps each destination separately, which usually keeps direct connections from forming, so traffic stays on the relay.
+
+Set `RUST_LOG`, for example `RUST_LOG=iroh=debug`, to write the networking library's diagnostics, including address discovery and hole punching, to standard error. For the background service, set it in the service's environment.
 
 Diagnostics come from the operating system. Entries marked `[audit]` come from MassRelay's local connection log. If you ran the daemon with a custom `--log-file PATH`, pass that path to `massrelay logs --log-file PATH`.
 
@@ -135,6 +139,8 @@ Use `massrelay decline PEER` to end a pairing. Use `massrelay revoke PEER` to cu
 These commands, `disable`, and `approve --reapprove` check for active sessions affected by the change. When sessions are active, rerun with `--force` to authorize disconnecting them. When idle, the command can ask for confirmation because it still withdraws access.
 
 ## What the relay can see
+
+A relay listens on TCP 3340 for the relay transport, UDP 4433 for the mailbox, and UDP 7842 for address discovery. Choose the interfaces with `massrelay relay --relay-bind`, `--udp-bind` and `--qad-bind`. Devices always send address discovery to port 7842 on the relay URL's host, so allow that port through the firewall. Address discovery uses a certificate signed by the relay's own key, which devices check against the key in the locator.
 
 A forwarding relay sees which endpoint IDs it forwards between, their relay-facing IP addresses, and packet sizes and timing. It cannot read shell or port traffic, identify the requested service or port, or see the contents of a session. A reachable direct route can keep working while the relay is down.
 

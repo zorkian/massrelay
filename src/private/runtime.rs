@@ -467,6 +467,76 @@ pub struct StatusView {
     pub last_sync: Option<String>,
     /// The recorded membership halt, if any.
     pub halt: Option<String>,
+    /// What this device knows about its own network paths (running owner only).
+    #[serde(default)]
+    pub network: Option<Box<NetworkView>>,
+}
+
+/// How this device can be reached, as its endpoint sees it now.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetworkView {
+    /// The home relay and whether the endpoint is connected to it.
+    pub relays: Vec<RelayView>,
+    /// Whether a network check has completed yet.
+    pub checked: bool,
+    pub udp_v4: bool,
+    pub udp_v6: bool,
+    /// Public addresses the relay observed for this device (QUIC address discovery).
+    pub public_v4: Option<String>,
+    pub public_v6: Option<String>,
+    /// Whether the relay saw this device's public port change, a sign of a NAT that maps
+    /// each destination separately and usually keeps hole punching from working. With a
+    /// single relay, `Some(false)` does not prove the mapping is stable for other
+    /// destinations. `None` until it has been measured.
+    pub varies_by_destination: Option<bool>,
+    /// Every direct address this device offers peers, including a router port mapping.
+    pub advertised: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelayView {
+    pub url: String,
+    pub connected: bool,
+    pub error: Option<String>,
+}
+
+/// Read the endpoint's current relay connection, network check and advertised addresses.
+pub(crate) fn network_view(endpoint: &Endpoint) -> NetworkView {
+    use iroh::Watcher as _;
+
+    let relays = endpoint
+        .home_relay_status()
+        .get()
+        .into_iter()
+        .map(|status| RelayView {
+            url: status.url().to_string(),
+            connected: status.is_connected(),
+            error: status.last_error().map(|error| format!("{error:#}")),
+        })
+        .collect();
+    let report = endpoint.net_report().get();
+    let mut advertised = endpoint
+        .addr()
+        .ip_addrs()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>();
+    advertised.sort();
+    NetworkView {
+        relays,
+        checked: report.is_some(),
+        udp_v4: report.as_ref().is_some_and(|r| r.udp_v4),
+        udp_v6: report.as_ref().is_some_and(|r| r.udp_v6),
+        public_v4: report
+            .as_ref()
+            .and_then(|r| r.global_v4)
+            .map(|a| a.to_string()),
+        public_v6: report
+            .as_ref()
+            .and_then(|r| r.global_v6)
+            .map(|a| a.to_string()),
+        varies_by_destination: report.as_ref().and_then(|r| r.mapping_varies_by_dest()),
+        advertised,
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -571,6 +641,7 @@ fn view(
         exposures: vec![],
         last_sync,
         halt,
+        network: None,
     }
 }
 
@@ -1250,6 +1321,7 @@ fn manage<M: Mailbox + Send + Sync + 'static>(
                 );
                 v.connections = node.log().connections();
                 v.activity = Some(node.activity());
+                v.network = Some(Box::new(network_view(&shared.endpoint)));
                 v.exposures = node
                     .exposures()
                     .into_iter()

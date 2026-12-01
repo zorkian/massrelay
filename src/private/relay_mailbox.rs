@@ -113,6 +113,7 @@ impl RelayMailbox {
         bind: SocketAddr,
         relay_url: Option<iroh::RelayUrl>,
     ) -> anyhow::Result<Self> {
+        let relay_pin = relay_url.map(|url| crate::qad::RelayPin::new(url, relay.id));
         let pin = Pin {
             relay_key: *relay.id.as_bytes(),
             incarnation: incarnation.to_bytes().to_vec(),
@@ -142,7 +143,7 @@ impl RelayMailbox {
                     let endpoint = match crate::bind_endpoint(
                         SecretKey::from_bytes(&seed),
                         bind,
-                        relay_url,
+                        relay_pin,
                         CLIENT_ALPN,
                         false,
                     )

@@ -29,6 +29,7 @@ mod private;
 mod private_group;
 #[cfg(unix)]
 mod private_relay;
+mod qad;
 mod remote_safety;
 #[cfg(unix)]
 #[allow(dead_code)]
@@ -157,6 +158,10 @@ enum Command {
         udp_bind: SocketAddr,
         #[arg(long, default_value = "0.0.0.0:3340")]
         relay_bind: SocketAddr,
+        /// UDP address for QUIC address discovery, which lets devices learn their public
+        /// address for direct connections. Devices use port 7842 on the relay URL's host.
+        #[arg(long, default_value = "0.0.0.0:7842")]
+        qad_bind: SocketAddr,
     },
     /// Show the relay’s identity, addresses, and store incarnation.
     #[cfg(unix)]
@@ -248,6 +253,7 @@ enum Command {
 fn main() {
     let cli =
         Cli::from_arg_matches(&grouped_cli().get_matches()).unwrap_or_else(|error| error.exit());
+    trace_from_env();
     #[cfg(windows)]
     let result = match cli.command {
         Some(Command::Service { name, shell }) => serve(cli.state_dir, &name, shell),
@@ -411,7 +417,8 @@ async fn execute(cli: Cli) -> Result<i32> {
         Command::Relay {
             udp_bind,
             relay_bind,
-        } => private_relay::run(dir, udp_bind, relay_bind).await?,
+            qad_bind,
+        } => private_relay::run(dir, udp_bind, relay_bind, qad_bind).await?,
         #[cfg(unix)]
         Command::RelayInfo => private_relay::info(&dir)?,
         #[cfg(unix)]
@@ -576,22 +583,50 @@ async fn shutdown() -> io::Result<()> {
     tokio::signal::ctrl_c().await
 }
 
+/// With `RUST_LOG` set (for example `RUST_LOG=iroh=debug`), write the matching library
+/// diagnostics, such as Iroh's address discovery and hole punching, to standard error.
+/// Without it nothing is installed and nothing extra is written.
+fn trace_from_env() {
+    let Ok(filter) = tracing_subscriber::EnvFilter::try_from_env("RUST_LOG") else {
+        if std::env::var_os("RUST_LOG").is_some() {
+            eprintln!("massrelay: ignoring RUST_LOG: it is not a valid filter");
+        }
+        return;
+    };
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(io::stderr)
+        .with_ansi(false)
+        .try_init();
+}
+
+/// Bind an Iroh endpoint. With a relay, it is the only relay, QUIC address discovery
+/// runs against it on `relay.qad_port`, and its TLS certificate is trusted by its pinned
+/// key (`qad::ca_config`).
 async fn bind_endpoint(
     key: SecretKey,
     bind: SocketAddr,
-    relay: Option<RelayUrl>,
+    relay: Option<qad::RelayPin>,
     alpn: &[u8],
     mdns: bool,
 ) -> Result<Endpoint> {
-    let mode = relay.map_or(RelayMode::Disabled, |url| RelayMode::custom([url]));
-    let endpoint = Endpoint::builder(presets::Minimal)
+    let mut builder = Endpoint::builder(presets::Minimal)
         .secret_key(key)
         .clear_ip_transports()
         .bind_addr(bind)?
-        .relay_mode(mode)
-        .alpns(vec![alpn.to_vec()])
-        .bind()
-        .await?;
+        .alpns(vec![alpn.to_vec()]);
+    builder = match relay {
+        None => builder.relay_mode(RelayMode::Disabled),
+        Some(pin) => builder
+            .ca_tls_config(qad::ca_config(&pin))
+            .relay_mode(RelayMode::Custom(iroh_relay::RelayMap::from_iter([
+                iroh_relay::RelayConfig::new(
+                    pin.url,
+                    Some(iroh_relay::RelayQuicConfig::new(pin.qad_port)),
+                ),
+            ]))),
+    };
+    let endpoint = builder.bind().await?;
     if mdns && !bind.ip().is_loopback() {
         match MdnsAddressLookup::builder()
             .service_name("massrelay")

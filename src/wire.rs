@@ -139,6 +139,11 @@ pub struct ServerAddr {
 }
 
 impl ServerAddr {
+    /// The relay as a device's endpoint uses it: its URL, pinned key and QAD port.
+    pub fn pin(&self) -> crate::qad::RelayPin {
+        crate::qad::RelayPin::new(self.relay.clone(), self.id)
+    }
+
     pub fn dial(&self, via_relay: bool) -> EndpointAddr {
         let addr = EndpointAddr::new(self.id).with_ip_addr(self.udp);
         if via_relay {
